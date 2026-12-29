@@ -125,6 +125,12 @@ class Collector:
     context_from: Callable[[Path, bool], dict | None] | None = None
     # Said to a user who ran without --root where there is no default.
     no_root_message: str = "Pass --root: this collector has no default location to read."
+    # Only Claude Code has these: the optimizer's flags (parser → None), a run
+    # that handles one of them and exits (args → exit code, or None to carry
+    # on collecting), and the push of its meter and fix ledger (args, key, url).
+    add_args: Callable[[argparse.ArgumentParser], None] | None = None
+    run_early: Callable[[argparse.Namespace], int | None] | None = None
+    push_extra: Callable[[argparse.Namespace, str, str], None] | None = None
 
 
 def _split_evenly(total: int, parts: int) -> list[int]:
@@ -600,6 +606,7 @@ def watch(
     interval: float,
     context: bool = False,
     titles: bool = False,
+    extra: Callable[[str, str], None] | None = None,
 ) -> int:
     """Collect on a loop, so spend is reported while the agent is still running.
 
@@ -646,6 +653,8 @@ def watch(
                       if landed else f"[{stamp}] Pushed {len(rows)} rows")
                 if context:
                     _send_context(config, newest_by_file, api_key, url, titles)
+            if extra:
+                extra(api_key, url)
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")
             # 429 and 5xx are the server asking for patience; everything else in
@@ -801,8 +810,13 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
         parser.add_argument("--titles", action="store_true",
                             help="name sessions on the Context screen by their first prompt "
                                  "(its first 80 characters leave this machine)")
+    if config.add_args is not None:
+        config.add_args(parser)
     args = parser.parse_args(argv)
+    if config.run_early is not None and (code := config.run_early(args)) is not None:
+        return code
     context = config.context_from is not None and not args.no_context
+    extra = (lambda key, url: config.push_extra(args, key, url)) if config.push_extra else None
     titles = context and args.titles
 
     if args.report and args.watch:
@@ -906,6 +920,7 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
             interval=args.interval,
             context=context,
             titles=titles,
+            extra=extra,
         )
 
     window = time.time() - DEFAULT_WINDOW_SECONDS
@@ -935,6 +950,10 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
         # Already covered: a push of nothing would still be a round trip, and
         # the marker already says where each of these files is up to.
         print("Nothing new to push")
+        # The meter and the ledger move without new calls, and their push needs
+        # a key; a quiet machine with no key still exits 0 without one.
+        if extra and os.environ.get("AIGHT_API_KEY"):
+            extra(os.environ["AIGHT_API_KEY"], os.environ.get("AIGHT_INGEST_URL", DEFAULT_INGEST_URL))
         return 0
 
     api_key = os.environ.get("AIGHT_API_KEY")
@@ -969,6 +988,8 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
     print(f"Pushed {len(rows)} rows to {_label(landed)}" if landed else f"Pushed {len(rows)} rows")
     if context:
         _send_context(config, newest_by_file, api_key, url, titles)
+    if extra:
+        extra(api_key, url)
     return 0
 
 

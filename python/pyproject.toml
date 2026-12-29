@@ -37,6 +37,7 @@ aight-collect-codex = "aight.collect.codex:cli"
 aight-collect-gemini = "aight.collect.gemini:cli"
 aight-collect-aider = "aight.collect.aider:cli"
 aight-proxy = "aight.collect.proxy:cli"
+aight-meter = "aight.collect.optimize:meter_main"
 
 [project.urls]
 Homepage = "https://aight.studio"

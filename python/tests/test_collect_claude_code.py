@@ -292,6 +292,9 @@ def _no_network(monkeypatch):
     # Context records are on by default and go out after every push; recorded
     # here so no test reaches the network through them.
     monkeypatch.setattr(collector, "push_context", lambda records, key, url, language: _SENT_CONTEXT.append(records))
+    # The optimizer's meter and ledger go out after every push too, read from
+    # ~/.aight; nothing in this module is about them (see test_optimize.py).
+    monkeypatch.setattr(claude_code_collect.optimize, "push_optimizer", lambda key, url, language: None)
 
 
 _SENT_CONTEXT: list[list[dict]] = []

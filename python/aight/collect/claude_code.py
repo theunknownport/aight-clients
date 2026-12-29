@@ -68,7 +68,7 @@ import json
 import re
 from pathlib import Path
 
-from . import base
+from . import base, optimize
 from .base import Call, Collector, _entry_timestamp
 
 AGENT_ID = "claude-code"
@@ -412,7 +412,15 @@ def _config() -> Collector:
         default_root=lambda: _transcript_dir(Path.cwd()),
         all_projects_root=lambda: TRANSCRIPT_ROOT,
         legacy_marker_path=LEGACY_MARKER_PATH,
+        add_args=optimize.add_args,
+        run_early=optimize.run,
+        push_extra=_push_optimizer,
     )
+
+
+def _push_optimizer(args, api_key: str, url: str) -> None:
+    if not args.no_optimizer:
+        optimize.push_optimizer(api_key, url, AGENT_ID)
 
 
 def main(argv: list[str] | None = None) -> int:
