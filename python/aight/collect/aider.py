@@ -123,7 +123,7 @@ def calls_from_log(path: Path, since: float | None = None) -> list[Call]:
     events at or before that Unix timestamp, per event rather than per file,
     for the reason the shared boundary arithmetic gives in base.pending."""
     calls: list[Call] = []
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(errors="replace").split("\n"):  # not splitlines(): it also breaks on U+2028 inside a JSON string
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:

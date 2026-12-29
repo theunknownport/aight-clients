@@ -217,6 +217,19 @@ row per step the agent took, under an external agent called `claude-code`. Cost
 lands on the step — the tool it called and the file it touched — rather than on
 a source line, because no source line of yours is involved.
 
+Each push also sends a **context record** per session that changed: what filled
+its context. That covers each call's token counts, every tool result and skill
+with its size, file and error flag, the `/compact` points, and what Claude Code
+put into the prompt before you typed (system prompt, tool definitions, skills
+list, MCP instructions, CLAUDE.md, plugin hooks). It feeds the Workspace's
+Context screen. A record replaces what that session sent before, so re-sending
+one never doubles anything. No prompt text goes up unless you ask for it:
+
+```bash
+aight-collect --titles       # also name sessions by their first prompt (first 80 characters)
+aight-collect --no-context   # spans only, no context records
+```
+
 That is the spend side. **Earnings you report yourself** — a collector reads
 token counts, not what the work was worth, and no SDK can infer it. Push them
 against the agent's id:
