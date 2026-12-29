@@ -371,7 +371,10 @@ def install_meter() -> None:
     else:
         aight_dir().mkdir(parents=True, exist_ok=True)
         _meter_state_path().write_text(json.dumps({"previous": previous}))
-        command = shutil.which("aight-meter") or "aight-meter"
+        # The script beside the running aight-collect first: a venv's bin is
+        # often not on the PATH of the shell Claude Code runs the statusline in.
+        sibling = Path(sys.argv[0]).resolve().with_name("aight-meter")
+        command = str(sibling) if sibling.is_file() else shutil.which("aight-meter") or "aight-meter"
         settings["statusLine"] = {**(previous if isinstance(previous, dict) else {}), "type": "command", "command": command}
         _save(path, settings)
         print(f"Meter installed: your statusline now runs through {command}"
