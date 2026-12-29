@@ -907,3 +907,11 @@ def test_a_unicode_line_separator_inside_a_message_does_not_split_its_line(tmp_p
     ]))
     assert len(calls_from_transcript(path)) == 1
     assert context_from(path)["items"][0][4] == 3
+
+
+def test_a_session_is_named_after_the_folder_most_of_it_ran_in(tmp_path):
+    path = tmp_path / "s.jsonl"
+    path.write_text("\n".join(json.dumps({**_assistant(f"m{i}", [], timestamp=f"2026-12-29T10:0{i}:00Z"), "cwd": cwd})
+                              for i, cwd in enumerate(["/Users/x/scratch-2026-12-29-ab12cd", "/Users/x/shop", "/Users/x/shop", "/Users/x/shop/web"])))
+    record = context_from(path)
+    assert record["project"] == "shop" and record["cwd"] == "/Users/x/shop"

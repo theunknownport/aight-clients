@@ -282,7 +282,13 @@ def context_from(path: Path, titles: bool = False) -> dict | None:
     tools: dict[str, tuple[str, str, str]] = {}
     cuts: list[str] = []
     setup: list[list] = []
-    cwd, title = "", ""
+    # The folder the session spent most of its lines in, and the project most of
+    # its calls ran in: not the first (Desktop starts in a scratch folder) and
+    # not the last (a `cd web` near the end would name it after a subfolder).
+    # The same rule as /bill's parser.
+    cwds: dict[str, int] = {}
+    call_projects: dict[str, int] = {}
+    title = ""
     before_first_call, snapshot, first_message = True, True, False
     for line in path.read_text(errors="replace").split("\n"):  # not splitlines(): it also breaks on U+2028 inside a JSON string
         try:
@@ -295,7 +301,7 @@ def context_from(path: Path, titles: bool = False) -> dict | None:
             return None
         ts = entry["timestamp"] if isinstance(entry.get("timestamp"), str) else ""
         if isinstance(entry.get("cwd"), str) and entry["cwd"]:
-            cwd = entry["cwd"]  # the last one: a session started in a scratch folder ends in its project
+            cwds[entry["cwd"]] = cwds.get(entry["cwd"], 0) + 1
         kind = entry.get("type")
         message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
         if kind == "attachment" and isinstance(entry.get("attachment"), dict):
@@ -352,6 +358,8 @@ def context_from(path: Path, titles: bool = False) -> dict | None:
                 calls[message_id][3] = max(calls[message_id][3], row[3])
                 continue
             calls[message_id] = row
+            name = Path(entry["cwd"]).name if isinstance(entry.get("cwd"), str) and entry["cwd"] else ""
+            call_projects[name] = call_projects.get(name, 0) + 1
     if not calls:
         return None
     items, sized = [], set()
@@ -366,8 +374,8 @@ def context_from(path: Path, titles: bool = False) -> dict | None:
               if name in EDIT_TOOLS and file_path and tool_id not in sized]
     record = {
         "session": path.stem,
-        "project": Path(cwd).name if cwd else "",
-        "cwd": cwd,
+        "project": max(call_projects, key=call_projects.get) if call_projects else "",
+        "cwd": max(cwds, key=cwds.get) if cwds else "",
         "calls": sorted(calls.values(), key=lambda c: c[0]),
         "items": items,
         "cuts": cuts,
