@@ -81,6 +81,9 @@ class Call:
     cache_creation_tokens: int
     steps: list[tuple[str, str]] = field(default_factory=list)
     timestamp: float = 0.0
+    # The 1-hour part of cache_creation_tokens, which costs 2x input instead of
+    # 1.25x. Sent as cache_creation_1h_tokens so the platform prices it right.
+    cache_creation_1h_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -206,6 +209,7 @@ def rows_for(calls: list[Call], agent_id: str) -> list[dict]:
         outputs = _split_evenly(call.output_tokens, parts)
         reads = _split_evenly(call.cache_read_tokens, parts)
         creations = _split_evenly(call.cache_creation_tokens, parts)
+        hours = _split_evenly(call.cache_creation_1h_tokens, parts)
         for index, (tool, file_path) in enumerate(call.steps):
             key = (tool, file_path, call.model)
             bucket = buckets.setdefault(
@@ -216,6 +220,7 @@ def rows_for(calls: list[Call], agent_id: str) -> list[dict]:
                     "output_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_creation_tokens": 0,
+                    "cache_creation_1h_tokens": 0,
                 },
             )
             bucket["calls"] += 1
@@ -223,6 +228,7 @@ def rows_for(calls: list[Call], agent_id: str) -> list[dict]:
             bucket["output_tokens"] += outputs[index]
             bucket["cache_read_tokens"] += reads[index]
             bucket["cache_creation_tokens"] += creations[index]
+            bucket["cache_creation_1h_tokens"] += hours[index]
 
     return [
         {
@@ -238,6 +244,9 @@ def rows_for(calls: list[Call], agent_id: str) -> list[dict]:
             "output_tokens": bucket["output_tokens"],
             "cache_read_tokens": bucket["cache_read_tokens"],
             "cache_creation_tokens": bucket["cache_creation_tokens"],
+            # Only when there is any, so rows from collectors that never see a
+            # 1-hour write (Codex, Gemini, Aider) keep their old shape.
+            **({"cache_creation_1h_tokens": bucket["cache_creation_1h_tokens"]} if bucket["cache_creation_1h_tokens"] else {}),
             "trace_id": "",
         }
         for (tool, file_path, model), bucket in buckets.items()

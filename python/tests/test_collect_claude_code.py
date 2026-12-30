@@ -934,3 +934,34 @@ def test_since_is_the_deliberate_re_send_the_refusal_names(tmp_path, monkeypatch
     assert main(["--root", str(tmp_path / "base"), "--since", "2020-01-01"]) == 0
     assert len(pushed) == 1
     assert json.loads(claude_code_collect.MARKER_PATH.read_text())["project"]["id"] == "proj_new"
+
+
+def _streamed_line(block, output_tokens, usage_extra=None):
+    usage = {"input_tokens": 10, "output_tokens": output_tokens, "cache_read_input_tokens": 0,
+             "cache_creation_input_tokens": 1000, **(usage_extra or {})}
+    return json.dumps({"type": "assistant", "timestamp": "2026-12-30T10:00:00Z",
+                       "message": {"id": "msg_split", "model": "claude-sonnet-5", "usage": usage, "content": [block]}})
+
+
+def test_a_streamed_message_keeps_the_tools_on_its_later_lines(tmp_path):
+    """Found 2026-12-30: Claude Code writes one message as several lines
+    (thinking, then each tool call). Reading only the first line put the
+    tool spend on "reply"."""
+    from aight.collect.base import rows_for
+    from aight.collect.claude_code import calls_from_transcript
+
+    one_hour = {"cache_creation": {"ephemeral_1h_input_tokens": 400}}
+    path = tmp_path / "s.jsonl"
+    path.write_text("\n".join([
+        _streamed_line({"type": "thinking", "thinking": "..."}, 5, one_hour),
+        _streamed_line({"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": "/a.py"}}, 40, one_hour),
+        _streamed_line({"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "ls"}}, 90, one_hour),
+        _streamed_line({"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "ls"}}, 90, one_hour),
+    ]))
+    (call,) = calls_from_transcript(path)
+    assert call.steps == [("Edit", "/a.py"), ("Bash", "")]
+    assert call.output_tokens == 90
+    assert call.cache_creation_1h_tokens == 400
+    rows = rows_for([call], "claude-code")
+    assert sorted(r["chain"][1]["function"] for r in rows) == ["Bash", "Edit"]
+    assert sum(r["cache_creation_1h_tokens"] for r in rows) == 400

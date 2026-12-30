@@ -88,14 +88,16 @@ def _transcript_dir(cwd: Path) -> Path:
     return TRANSCRIPT_ROOT / str(cwd).replace("/", "-")
 
 
+def _tool_blocks(message: dict) -> list[dict]:
+    return [b for b in message.get("content") or [] if isinstance(b, dict) and b.get("type") == "tool_use"]
+
+
+def _step(block: dict) -> tuple[str, str]:
+    return (block.get("name") or "unknown", (block.get("input") or {}).get("file_path") or "")
+
+
 def _steps_of(message: dict) -> list[tuple[str, str]]:
-    steps = []
-    for block in message.get("content") or []:
-        if not isinstance(block, dict) or block.get("type") != "tool_use":
-            continue
-        tool_input = block.get("input") or {}
-        steps.append((block.get("name") or "unknown", tool_input.get("file_path") or ""))
-    return steps or [("reply", "")]
+    return [_step(b) for b in _tool_blocks(message)] or [("reply", "")]
 
 
 def calls_from_transcript(path: Path, since: float | None = None) -> list[Call]:
@@ -109,6 +111,12 @@ def calls_from_transcript(path: Path, since: float | None = None) -> list[Call]:
     span the boundary, and a file-level test would either re-push everything
     in it or drop a live session's newer calls along with its older ones."""
     seen: dict[str, Call] = {}
+    # Claude Code writes a streamed message as several lines with the same id,
+    # one content block each: typically thinking first, then the tool call.
+    # Reading tools from the first line only put most tool spend on "reply"
+    # (found 2026-12-30: 42 of 62 messages in one real transcript were split).
+    # So every line's tool_use blocks count, deduped by their own id.
+    tool_ids: dict[str, set[str]] = {}
     for line in path.read_text(errors="replace").split("\n"):  # not splitlines(): it also breaks on U+2028 inside a JSON string
         try:
             entry = json.loads(line)
@@ -142,15 +150,27 @@ def calls_from_transcript(path: Path, since: float | None = None) -> list[Call]:
             # rows_for, so it cannot bump a real (tool, file, model) call count.
             continue
         if message_id in seen:
+            call = seen[message_id]
+            # Early lines of a streamed message carry a partial output count.
+            call.output_tokens = max(call.output_tokens, usage.get("output_tokens", 0) or 0)
+            new = [b for b in _tool_blocks(message) if b.get("id") not in tool_ids[message_id]]
+            if new:
+                if call.steps == [("reply", "")]:
+                    call.steps = []
+                call.steps.extend(_step(b) for b in new)
+                tool_ids[message_id].update(b.get("id") for b in new)
             continue
+        tool_ids[message_id] = {b.get("id") for b in _tool_blocks(message)}
+        creation = usage.get("cache_creation_input_tokens", 0) or 0
         seen[message_id] = Call(
             model=model,
             input_tokens=usage.get("input_tokens", 0) or 0,
             output_tokens=usage.get("output_tokens", 0) or 0,
             cache_read_tokens=usage.get("cache_read_input_tokens", 0) or 0,
-            cache_creation_tokens=usage.get("cache_creation_input_tokens", 0) or 0,
+            cache_creation_tokens=creation,
             steps=_steps_of(message),
             timestamp=timestamp or 0.0,
+            cache_creation_1h_tokens=min((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens", 0) or 0, creation),
         )
     return list(seen.values())
 
