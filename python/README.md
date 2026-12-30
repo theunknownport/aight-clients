@@ -278,8 +278,30 @@ because a collector pushes no timestamp and an external row would always be the
 newest thing in the window and win the guess by default. Reported, yes; guessed,
 no.
 
-Leave it running and the spend appears as you work, rather than whenever you
-next remember to run it:
+### Keep it current in the background
+
+One command installs a job that runs the collectors every 10 minutes and at
+login, so new sessions reach the Workspace without a terminal open:
+
+```bash
+pip install -U aight     # or: uv tool install aight (not uvx: its cache is temporary)
+AIGHT_API_KEY=aight_... aight-collect --install-service --since 2026-11-30
+aight-collect --service-status       # installed? last run?
+aight-collect --uninstall-service    # removes the job and the stored key
+```
+
+- macOS: a LaunchAgent; Linux: a systemd user timer, or a crontab line without
+  systemd; Windows: a Task Scheduler task. `--every MINUTES` changes the interval.
+- Each run sends new Claude Code sessions, plus Codex CLI and Gemini CLI if
+  `~/.codex/sessions` or `~/.gemini/tmp` exist, with context records and the
+  limit meter and fix ledger. Aider is not included.
+- `--since` applies to the first run only (without it a first run sends the last
+  day). Pass 30 days back for your full Claude Code history, or the newest call
+  you already saved from aight.studio/bill so nothing is counted twice.
+- The key is stored in `~/.aight/collect.env`, readable only by you; the job
+  definition holds no secret. Each run logs to `~/.aight/collector.log`.
+
+Or keep it in the foreground and the spend appears as you work:
 
 ```bash
 aight-collect --watch              # re-scan every 30s, until Ctrl-C

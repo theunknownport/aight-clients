@@ -171,6 +171,15 @@ re-run sends only what is new, plus `--report` (a priced breakdown, nothing sent
 `--all-time`, `--root`, and `--watch [--interval SECONDS]`. `--all-projects`
 widens past the default root where the default is not already everything.
 
+To keep a Workspace current without a terminal open, install the background
+job once: `AIGHT_API_KEY=aight_... aight-collect --install-service --since
+<date 30 days ago>`. It registers a LaunchAgent (macOS), a systemd user timer
+or crontab line (Linux) or a Task Scheduler task (Windows) that runs every 10
+minutes (`--every MINUTES`) and at login, sending new Claude Code, Codex CLI and
+Gemini CLI sessions. `--since` sets where its first run starts; later runs
+resume. The key is kept in `~/.aight/collect.env` (mode 600), never in the job.
+`--service-status` and `--uninstall-service` check and remove it.
+
 `--watch` re-scans on an interval — 30 seconds unless `--interval` says
 otherwise — until you interrupt it, so spend is reported while the agent is
 still running rather than whenever someone remembers to run the command. It

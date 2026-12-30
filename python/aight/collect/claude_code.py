@@ -68,7 +68,7 @@ import json
 import re
 from pathlib import Path
 
-from . import base, optimize
+from . import base, optimize, service
 from .base import Call, Collector, _entry_timestamp
 
 AGENT_ID = "claude-code"
@@ -153,6 +153,11 @@ def calls_from_transcript(path: Path, since: float | None = None) -> list[Call]:
             call = seen[message_id]
             # Early lines of a streamed message carry a partial output count.
             call.output_tokens = max(call.output_tokens, usage.get("output_tokens", 0) or 0)
+            # The call is as new as its last line. The resume marker records the
+            # newest call timestamp, and a marker at the first line's time let
+            # the next run read the later lines as a fresh call (found by the
+            # background job's second run re-sending one call).
+            call.timestamp = max(call.timestamp, timestamp or 0.0)
             new = [b for b in _tool_blocks(message) if b.get("id") not in tool_ids[message_id]]
             if new:
                 if call.steps == [("reply", "")]:
@@ -432,10 +437,20 @@ def _config() -> Collector:
         default_root=lambda: _transcript_dir(Path.cwd()),
         all_projects_root=lambda: TRANSCRIPT_ROOT,
         legacy_marker_path=LEGACY_MARKER_PATH,
-        add_args=optimize.add_args,
-        run_early=optimize.run,
+        add_args=_add_args,
+        run_early=_run_early,
         push_extra=_push_optimizer,
     )
+
+
+def _add_args(parser) -> None:
+    optimize.add_args(parser)
+    service.add_args(parser)
+
+
+def _run_early(args) -> int | None:
+    code = service.run(args)
+    return code if code is not None else optimize.run(args)
 
 
 def _push_optimizer(args, api_key: str, url: str) -> None:

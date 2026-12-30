@@ -965,3 +965,21 @@ def test_a_streamed_message_keeps_the_tools_on_its_later_lines(tmp_path):
     rows = rows_for([call], "claude-code")
     assert sorted(r["chain"][1]["function"] for r in rows) == ["Bash", "Edit"]
     assert sum(r["cache_creation_1h_tokens"] for r in rows) == 400
+
+
+def test_a_resume_after_a_streamed_message_sends_nothing_again(tmp_path):
+    """The marker must cover a message's last line, or the next run re-sends it."""
+    from aight.collect.claude_code import calls_from_transcript
+
+    def line(block, ts):
+        return json.dumps({"type": "assistant", "timestamp": ts, "message": {
+            "id": "msg_x", "model": "claude-sonnet-5", "content": [block],
+            "usage": {"input_tokens": 5, "output_tokens": 9, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+
+    path = tmp_path / "s.jsonl"
+    path.write_text("\n".join([
+        line({"type": "thinking", "thinking": "..."}, "2026-12-30T10:00:00Z"),
+        line({"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}, "2026-12-30T10:00:04Z"),
+    ]))
+    (call,) = calls_from_transcript(path)
+    assert calls_from_transcript(path, since=call.timestamp) == []
