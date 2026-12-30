@@ -120,8 +120,17 @@ class Collector:
     all_projects_root: Callable[[], Path] | None = None
     # Only Claude Code has one: a marker that predates the per-file shape.
     legacy_marker_path: Path | None = None
+    # Only Claude Code has one too: a transcript's context record for the
+    # Workspace's Context screen (path, titles) → record, or None to skip it.
+    context_from: Callable[[Path, bool], dict | None] | None = None
     # Said to a user who ran without --root where there is no default.
     no_root_message: str = "Pass --root: this collector has no default location to read."
+    # Only Claude Code has these: the optimizer's flags (parser → None), a run
+    # that handles one of them and exits (args → exit code, or None to carry
+    # on collecting), and the push of its meter and fix ledger (args, key, url).
+    add_args: Callable[[argparse.ArgumentParser], None] | None = None
+    run_early: Callable[[argparse.Namespace], int | None] | None = None
+    push_extra: Callable[[argparse.Namespace, str, str], None] | None = None
 
 
 def _split_evenly(total: int, parts: int) -> list[int]:
@@ -364,6 +373,86 @@ def push(rows: list[dict], api_key: str, url: str, language: str) -> dict:
         return {}
 
 
+# A context push is batched under the API's 8 MB body cap; a single record past
+# this is a session too big to send whole, and is skipped with a warning.
+CONTEXT_BATCH_RECORDS = 50
+CONTEXT_BATCH_BYTES = 4 * 1024 * 1024
+CONTEXT_MAX_RECORD_BYTES = 7 * 1024 * 1024
+
+
+def _context_url(url: str) -> str:
+    return url.rsplit("/", 1)[0] + "/context"
+
+
+def push_context(records: list[dict], api_key: str, url: str, language: str) -> None:
+    """POST context records in batches. Each record replaces what the API held
+    for that session, so a retry or a re-run sends nothing twice."""
+    batch: list[bytes] = []
+    size = 0
+
+    def send() -> None:
+        request = urllib.request.Request(
+            _context_url(url),
+            data=b"[" + b",".join(batch) + b"]",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+                "X-Aight-Sdk-Language": language,
+                "X-Aight-Sdk-Version": SDK_VERSION,
+            },
+        )
+        with urllib.request.urlopen(request, timeout=60) as response:
+            response.read()
+
+    for record in records:
+        body = json.dumps(record, separators=(",", ":")).encode()
+        if len(body) > CONTEXT_MAX_RECORD_BYTES:
+            print(f"Skipped the context record for {record['session']}: {len(body) // 1_000_000} MB is too big to send",
+                  file=sys.stderr)
+            continue
+        if batch and (len(batch) >= CONTEXT_BATCH_RECORDS or size + len(body) > CONTEXT_BATCH_BYTES):
+            send()
+            batch, size = [], 0
+        batch.append(body)
+        size += len(body)
+    if batch:
+        send()
+
+
+def _context_records(config: Collector, files, titles: bool) -> list[dict]:
+    records = []
+    for path in files:
+        try:
+            record = config.context_from(Path(path), titles)
+        except OSError:
+            continue  # vanished or unreadable since the scan: its spans already went up
+        if record:
+            records.append(record)
+    return records
+
+
+def _send_context(config: Collector, files, api_key: str, url: str, titles: bool) -> None:
+    """Context records for the files that changed this run. Sent after the
+    spans and the marker, so a failure here can only cost the Context screen
+    an update — never a span — and the run still exits 0."""
+    records = _context_records(config, files, titles)
+    if not records:
+        return
+    try:
+        push_context(records, api_key, url, config.language)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            print("This AIght API doesn't take context records yet; spans went up as usual.", file=sys.stderr)
+        else:
+            print(f"Context records rejected with {e.code}: {e.read().decode(errors='replace')}", file=sys.stderr)
+        return
+    except urllib.error.URLError as e:
+        print(f"Could not send context records to {_context_url(url)}: {e.reason}", file=sys.stderr)
+        return
+    print(f"Sent {len(records)} context record(s) for the Context screen")
+
+
 def _push_state(config: Collector) -> dict[str, float]:
     """{resolved transcript path: newest call time pushed} — empty when
     nothing has been pushed from this machine yet.
@@ -515,6 +604,9 @@ def watch(
     covered: dict[str, float] | None,
     destination: dict | None,
     interval: float,
+    context: bool = False,
+    titles: bool = False,
+    extra: Callable[[str, str], None] | None = None,
 ) -> int:
     """Collect on a loop, so spend is reported while the agent is still running.
 
@@ -559,6 +651,10 @@ def watch(
                 stamp = datetime.now(UTC).strftime("%H:%M:%S")
                 print(f"[{stamp}] Pushed {len(rows)} rows to {_label(landed)}"
                       if landed else f"[{stamp}] Pushed {len(rows)} rows")
+                if context:
+                    _send_context(config, newest_by_file, api_key, url, titles)
+            if extra:
+                extra(api_key, url)
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")
             # 429 and 5xx are the server asking for patience; everything else in
@@ -608,7 +704,8 @@ TOKEN_KINDS = (
 )
 
 
-def report(rows: list[dict], agent: str, prices: dict | None, top: int = 8) -> str:
+def report(rows: list[dict], agent: str, prices: dict | None, top: int = 8,
+           prog: str = "aight-collect") -> str:
     """A breakdown worth a screenshot: what the calls in `rows` would cost at
     list price, by token type, by step and by model. With `prices` None (the
     server was unreachable) it reports tokens instead of dollars."""
@@ -666,7 +763,12 @@ def report(rows: list[dict], agent: str, prices: dict | None, top: int = 8) -> s
     out += [line(k, v) for k, v in sorted(by_model.items(), key=lambda kv: -kv[1])[:top]]
     if unpriced:
         out += ["", "No list price yet for: " + ", ".join(sorted(unpriced)) + " (counted as $0)"]
-    out += ["", "Nothing was sent. Per line of your own agent's code: https://aight.studio"]
+    # The report is the hook, so it ends on the next two things to try: the
+    # free one first, then what only the hosted Workspace does.
+    out += ["", "Nothing was sent.",
+            f"  What one feature cost:  {prog} --report --since <commit>",
+            "  Keep the history:       drop --report to push it to the Workspace",
+            "                          (coding agents are on Pro: https://aight.studio)"]
     return "\n".join(out)
 
 
@@ -701,7 +803,21 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
                         metavar="SECONDS",
                         help=f"seconds between scans with --watch "
                              f"(default: {DEFAULT_INTERVAL_SECONDS})")
+    if config.context_from is not None:
+        parser.add_argument("--no-context", action="store_true",
+                            help="don't send context records (what filled each session's context, "
+                                 "for the Workspace's Context screen)")
+        parser.add_argument("--titles", action="store_true",
+                            help="name sessions on the Context screen by their first prompt "
+                                 "(its first 80 characters leave this machine)")
+    if config.add_args is not None:
+        config.add_args(parser)
     args = parser.parse_args(argv)
+    if config.run_early is not None and (code := config.run_early(args)) is not None:
+        return code
+    context = config.context_from is not None and not args.no_context
+    extra = (lambda key, url: config.push_extra(args, key, url)) if config.push_extra else None
+    titles = context and args.titles
 
     if args.report and args.watch:
         parser.error("--report prints once; it can't be combined with --watch.")
@@ -802,6 +918,9 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
             # which is the best available answer to where the next one should.
             destination=destination or _marker_project(config),
             interval=args.interval,
+            context=context,
+            titles=titles,
+            extra=extra,
         )
 
     window = time.time() - DEFAULT_WINDOW_SECONDS
@@ -818,15 +937,23 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
 
     if args.report:
         url = os.environ.get("AIGHT_INGEST_URL", DEFAULT_INGEST_URL)
-        print(report(rows, config.agent_id, fetch_prices(rows, url)))
+        print(report(rows, config.agent_id, fetch_prices(rows, url), prog=config.prog))
         return 0
     if args.dry_run:
+        if context:
+            records = _context_records(config, newest_by_file, titles)
+            size = sum(len(json.dumps(r, separators=(",", ":"))) for r in records)
+            print(f"{len(records)} context record(s), {size // 1000:,} KB, would go up too")
         print(json.dumps(rows, indent=2))
         return 0
     if not rows:
         # Already covered: a push of nothing would still be a round trip, and
         # the marker already says where each of these files is up to.
         print("Nothing new to push")
+        # The meter and the ledger move without new calls, and their push needs
+        # a key; a quiet machine with no key still exits 0 without one.
+        if extra and os.environ.get("AIGHT_API_KEY"):
+            extra(os.environ["AIGHT_API_KEY"], os.environ.get("AIGHT_INGEST_URL", DEFAULT_INGEST_URL))
         return 0
 
     api_key = os.environ.get("AIGHT_API_KEY")
@@ -859,6 +986,10 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
     # whether they landed where you meant or in someone else's workspace.
     landed = result.get("project") or destination
     print(f"Pushed {len(rows)} rows to {_label(landed)}" if landed else f"Pushed {len(rows)} rows")
+    if context:
+        _send_context(config, newest_by_file, api_key, url, titles)
+    if extra:
+        extra(api_key, url)
     return 0
 
 

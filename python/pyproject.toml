@@ -1,6 +1,6 @@
 [project]
 name = "aight"
-version = "0.2.2"
+version = "0.2.3"
 description = "Attribute LLM spend to the exact source line, and push it to the AIght Workspace at aight.studio."
 # SPDX identifier; the text it refers to is the LICENSE file in this directory.
 # The bare string is PEP 639, which is why the build floor below is setuptools
@@ -37,6 +37,7 @@ aight-collect-codex = "aight.collect.codex:cli"
 aight-collect-gemini = "aight.collect.gemini:cli"
 aight-collect-aider = "aight.collect.aider:cli"
 aight-proxy = "aight.collect.proxy:cli"
+aight-meter = "aight.collect.optimize:meter_main"
 
 [project.urls]
 Homepage = "https://aight.studio"

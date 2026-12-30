@@ -217,6 +217,49 @@ row per step the agent took, under an external agent called `claude-code`. Cost
 lands on the step — the tool it called and the file it touched — rather than on
 a source line, because no source line of yours is involved.
 
+Each push also sends a **context record** per session that changed: what filled
+its context. That covers each call's token counts, every tool result and skill
+with its size, file and error flag, the `/compact` points, and what Claude Code
+put into the prompt before you typed (system prompt, tool definitions, skills
+list, MCP instructions, CLAUDE.md, plugin hooks). It feeds the Workspace's
+Context screen. A record replaces what that session sent before, so re-sending
+one never doubles anything. No prompt text goes up unless you ask for it:
+
+```bash
+aight-collect --titles       # also name sessions by their first prompt (first 80 characters)
+aight-collect --no-context   # spans only, no context records
+```
+
+### Optimize: one-click fixes and your real limits
+
+The Workspace's Optimize screen names what eats your plan's limits and gives one
+command for each fix. The fix is an edit to Claude Code's own switches: the ones
+`/mcp`, `/plugin` and `/model` write. A backup of the file is taken first, and
+`--undo` reverses exactly that edit:
+
+```bash
+aight-collect --apply "mcp-off:Google Drive" --all-projects  # or --project PATH (default: here)
+aight-collect --apply plugin-off:NAME
+aight-collect --apply skills-unused   # skills unused in 30 days: listed by name only, still invocable
+aight-collect --apply model:sonnet
+aight-collect --undo model:sonnet
+aight-collect --log-fix claudemd-trim # record a fix made by hand
+```
+
+Changes take effect in new sessions. Claude Code rewrites `~/.claude.json` while
+it runs, so if an edit there doesn't stick, the CLI says so. Close Claude Code and
+run it again.
+
+Which plan you need comes from your real limit usage, which Claude Code shows
+only to its statusline. The meter logs it to `~/.aight/limits.jsonl` and then
+runs your existing statusline, so what you see doesn't change:
+
+```bash
+aight-collect --install-meter     # also adds /aight-optimize (Claude trims CLAUDE.md, with your approval)
+aight-collect --uninstall-meter
+aight-collect --no-optimizer      # don't send the meter and the fix ledger
+```
+
 That is the spend side. **Earnings you report yourself** — a collector reads
 token counts, not what the work was worth, and no SDK can infer it. Push them
 against the agent's id:

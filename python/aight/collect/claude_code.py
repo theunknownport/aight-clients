@@ -62,10 +62,13 @@ that points it at Claude Code's directory.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import re
 from pathlib import Path
 
-from . import base
+from . import base, optimize
 from .base import Call, Collector, _entry_timestamp
 
 AGENT_ID = "claude-code"
@@ -106,7 +109,7 @@ def calls_from_transcript(path: Path, since: float | None = None) -> list[Call]:
     span the boundary, and a file-level test would either re-push everything
     in it or drop a live session's newer calls along with its older ones."""
     seen: dict[str, Call] = {}
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(errors="replace").split("\n"):  # not splitlines(): it also breaks on U+2028 inside a JSON string
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
@@ -152,6 +155,237 @@ def calls_from_transcript(path: Path, since: float | None = None) -> list[Call]:
     return list(seen.values())
 
 
+# --- Context records ---------------------------------------------------------
+#
+# What filled each session's context, for the Workspace's Context screen: the
+# calls, every tool result and skill text with its size, the /compact cuts and
+# what Claude Code recorded putting into the prompt before the first call. One
+# record per transcript file, replaced server-side on every push, so sending a
+# session again can never double it. The analysis runs in the browser
+# (TRYMONE web/src/contextMap.js); this only extracts, by the same rules as
+# /bill's parser (web/src/bill.js) — keep the two in step.
+
+FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit"}
+EDIT_TOOLS = FILE_TOOLS - {"Read"}
+# An image (a screenshot) is ~1,500 tokens; a PDF ~2,000 a page, its text plus
+# an image of the page. Kept as characters, 4 to a token, like text.
+IMAGE_CHARS = 1500 * 4
+PDF_PAGE_CHARS = 2000 * 4
+_PDF_PAGE = re.compile(rb"/Type\s*/Page[^s]")
+TITLE_CHARS = 80
+
+
+def _pdf_pages(data: str) -> int:
+    # ponytail: pages counted from /Type /Page markers; a PDF that packs them into
+    # compressed object streams counts as one page (an underestimate).
+    try:
+        return max(1, len(_PDF_PAGE.findall(base64.b64decode(data))))
+    except (binascii.Error, ValueError):
+        return 1
+
+
+def _chars(content) -> int:
+    """Characters a message adds to the context."""
+    if isinstance(content, str):
+        return len(content)
+    if not isinstance(content, list):
+        return 0
+    n = 0
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        source = block.get("source") or {}
+        if block.get("type") == "image":
+            n += IMAGE_CHARS
+        elif block.get("type") == "document" and isinstance(source.get("data"), str):
+            n += _pdf_pages(source["data"]) * PDF_PAGE_CHARS
+        elif isinstance(block.get("text"), str):
+            n += len(block["text"])
+    return n
+
+
+def _json_len(value) -> int:
+    # The length JSON.stringify gives, so both parsers measure tool schemas alike.
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
+
+
+def _chars_of(value) -> int:
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(len(x) if isinstance(x, str) else _json_len(x) for x in value)
+    return 0
+
+
+def _server_label(raw: str) -> str:
+    return re.sub(r"^plugin_[^_]+_", "", re.sub(r"^claude_ai_", "", raw)).replace("_", " ")
+
+
+def _hook_name(attachment: dict) -> str:
+    match = re.search(r"([\w.-]+)@[\w.-]+", str(attachment.get("hookKinds") or ""))
+    return match.group(1) if match else "unnamed hook"
+
+
+def setup_parts(a: dict) -> list[list]:
+    """[group, name, chars] for one attachment entry: what Claude Code recorded
+    putting into the prompt. Older transcripts write none of these."""
+    kind = a.get("type")
+    if kind == "prompt_snapshot":
+        tools = a.get("tools")
+        if not isinstance(tools, list):
+            return []  # the snapshot without tools repeats the system prompt
+        by: dict[str, int] = {}
+        for tool in tools:
+            name = tool.get("name") if isinstance(tool, dict) else None
+            server = _server_label(name.split("__")[1]) if isinstance(name, str) and name.startswith("mcp__") else "built-in"
+            by[server] = by.get(server, 0) + _json_len(tool)
+        return [["System prompt", "", _chars_of(a.get("systemPrompt"))]] + [["Tool definitions", n, c] for n, c in by.items()]
+    if kind == "deferred_tools_delta":
+        return [["Deferred tool list", "", _chars_of(a.get("addedLines"))]]
+    if kind == "mcp_instructions_delta":
+        names = a.get("addedNames") or []
+        return [["MCP instructions", _server_label(str(names[i]) if i < len(names) else "unnamed"), _chars_of(b)]
+                for i, b in enumerate(a.get("addedBlocks") or [])]
+    if kind == "skill_listing":
+        return [] if a.get("isInitial") is False else [["Skills list", "", _chars_of(a.get("content"))]]
+    if kind == "agent_listing_delta":
+        return [["Agent list", "", _chars_of(a.get("addedLines"))]]
+    if kind == "instructions":
+        return [["CLAUDE.md & memory", Path(f.get("path") or "unnamed").name, _chars_of(f.get("content"))]
+                for f in a.get("files") or [] if isinstance(f, dict)]
+    if kind == "hook_success":
+        return [["Hooks", _hook_name(a), len(a["content"])]] if a.get("hookEvent") == "SessionStart" and isinstance(a.get("content"), str) and a["content"] else []
+    if kind == "hook_additional_context":
+        return [["Hooks", "unnamed hook", _chars_of(a.get("content"))]]
+    return []
+
+
+def _prompt_text(content) -> str:
+    """A typed prompt, as a title. Skips the tags Claude Code wraps around slash
+    commands and reminders."""
+    text = content if isinstance(content, str) else next(
+        (b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"), "") if isinstance(content, list) else ""
+    if not isinstance(text, str) or not text.strip() or text.lstrip().startswith("<") or re.match(r"^(Caveat:|\[Request interrupted)", text):
+        return ""
+    return " ".join(text.split())[:TITLE_CHARS]
+
+
+def context_from(path: Path, titles: bool = False) -> dict | None:
+    """One transcript's context record, or None for a subagent's transcript
+    (it has its own context) or a file with no billed call. No prompt text
+    unless `titles`: then the first typed prompt, cut to 80 characters."""
+    if "subagents" in path.parts:
+        return None
+    calls: dict[str, list] = {}
+    results: list[list] = []
+    seen_results: set[str] = set()
+    tools: dict[str, tuple[str, str, str]] = {}
+    cuts: list[str] = []
+    setup: list[list] = []
+    # The folder the session spent most of its lines in, and the project most of
+    # its calls ran in: not the first (Desktop starts in a scratch folder) and
+    # not the last (a `cd web` near the end would name it after a subfolder).
+    # The same rule as /bill's parser.
+    cwds: dict[str, int] = {}
+    call_projects: dict[str, int] = {}
+    title = ""
+    before_first_call, snapshot, first_message = True, True, False
+    for line in path.read_text(errors="replace").split("\n"):  # not splitlines(): it also breaks on U+2028 inside a JSON string
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("isSidechain"):
+            return None
+        ts = entry["timestamp"] if isinstance(entry.get("timestamp"), str) else ""
+        if isinstance(entry.get("cwd"), str) and entry["cwd"]:
+            cwds[entry["cwd"]] = cwds.get(entry["cwd"], 0) + 1
+        kind = entry.get("type")
+        message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        if kind == "attachment" and isinstance(entry.get("attachment"), dict):
+            attachment = entry["attachment"]
+            # The Desktop app writes the tools snapshot just after the first call;
+            # it describes that call all the same, so the first one counts.
+            if snapshot and attachment.get("type") == "prompt_snapshot" and isinstance(attachment.get("tools"), list):
+                snapshot = False
+                setup += setup_parts(attachment)
+            elif before_first_call:
+                setup += setup_parts(attachment)
+        elif kind == "user":
+            content = message.get("content")
+            meta = bool(entry.get("isMeta"))
+            if before_first_call and not first_message and not meta:
+                first_message = True
+                setup.append(["Your first message", "", _chars(content)])
+            if titles and not title and not meta:
+                title = _prompt_text(content)
+            if meta and entry.get("sourceToolUseID"):
+                key = f"skill:{entry['sourceToolUseID']}"
+                if key not in seen_results:
+                    seen_results.add(key)
+                    results.append([ts, "skill", entry["sourceToolUseID"], _chars(content), 0])
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("tool_use_id") and block["tool_use_id"] not in seen_results:
+                        seen_results.add(block["tool_use_id"])
+                        results.append([ts, "result", block["tool_use_id"], _chars(block.get("content")), 1 if block.get("is_error") is True else 0])
+        elif kind == "system" and entry.get("subtype") == "compact_boundary":
+            if ts:
+                cuts.append(ts)
+        elif kind == "assistant":
+            for block in message.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") and block.get("name"):
+                    tool_input = block.get("input") or {}
+                    file_path = (tool_input.get("file_path") or tool_input.get("notebook_path") or "") if block["name"] in FILE_TOOLS else ""
+                    skill = (tool_input.get("skill") or "") if block["name"] == "Skill" else ""
+                    tools[block["id"]] = (block["name"], file_path, skill)
+            usage = message.get("usage") or {}
+            if before_first_call and usage:
+                before_first_call = False
+            message_id, model = message.get("id"), message.get("model")
+            if not message_id or not model or not usage:
+                continue
+            row = [ts, model, int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0),
+                   int(usage.get("cache_read_input_tokens") or 0), int(usage.get("cache_creation_input_tokens") or 0),
+                   min(int((usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0), int(usage.get("cache_creation_input_tokens") or 0))]
+            if not any(row[2:6]):
+                continue
+            if message_id in calls:
+                # Streamed messages are written line by line; early lines carry a
+                # partial output count.
+                calls[message_id][3] = max(calls[message_id][3], row[3])
+                continue
+            calls[message_id] = row
+            name = Path(entry["cwd"]).name if isinstance(entry.get("cwd"), str) and entry["cwd"] else ""
+            call_projects[name] = call_projects.get(name, 0) + 1
+    if not calls:
+        return None
+    items, sized = [], set()
+    for ts, kind, tool_id, chars, error in results:
+        if tool_id in tools and chars:
+            name, file_path, skill = tools[tool_id]
+            items.append([ts, kind, name, file_path, chars, error, skill])
+            sized.add(tool_id)
+    # An edit with no sized result still has to be visible, or a file read once
+    # and then edited would be flagged "never edited".
+    items += [["", "result", name, file_path, 0, 0, ""] for tool_id, (name, file_path, _) in tools.items()
+              if name in EDIT_TOOLS and file_path and tool_id not in sized]
+    record = {
+        "session": path.stem,
+        "project": max(call_projects, key=call_projects.get) if call_projects else "",
+        "cwd": max(cwds, key=cwds.get) if cwds else "",
+        "calls": sorted(calls.values(), key=lambda c: c[0]),
+        "items": items,
+        "cuts": cuts,
+        "setup": [p for p in setup if p[2] > 0],
+    }
+    if title:
+        record["title"] = title
+    return record
+
+
 def rows_for(calls: list[Call]) -> list[dict]:
     """Ingest rows for these calls, rooted at Claude Code.
 
@@ -173,11 +407,20 @@ def _config() -> Collector:
         root_help="transcript directory (default: this project's)",
         calls_from=calls_from_transcript,
         rows_for=rows_for,
+        context_from=context_from,
         marker_path=MARKER_PATH,
         default_root=lambda: _transcript_dir(Path.cwd()),
         all_projects_root=lambda: TRANSCRIPT_ROOT,
         legacy_marker_path=LEGACY_MARKER_PATH,
+        add_args=optimize.add_args,
+        run_early=optimize.run,
+        push_extra=_push_optimizer,
     )
+
+
+def _push_optimizer(args, api_key: str, url: str) -> None:
+    if not args.no_optimizer:
+        optimize.push_optimizer(api_key, url, AGENT_ID)
 
 
 def main(argv: list[str] | None = None) -> int:

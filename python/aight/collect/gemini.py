@@ -182,7 +182,7 @@ def calls_from_session(path: Path, since: float | None = None) -> list[Call]:
     that came before it.
     """
     folded: dict[str, dict] = {}
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(errors="replace").split("\n"):  # not splitlines(): it also breaks on U+2028 inside a JSON string
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:

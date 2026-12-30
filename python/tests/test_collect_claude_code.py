@@ -15,12 +15,19 @@ import pytest
 from aight.collect import base as collector
 from aight.collect import claude_code as claude_code_collect
 from aight.collect.base import _split_evenly, parse_since, pending
-from aight.collect.claude_code import calls_from_transcript, main, rows_for
+from aight.collect.claude_code import (
+    calls_from_transcript,
+    context_from,
+    main,
+    rows_for,
+)
 
 # Read at import, before any fixture patches it: the marker path the module
 # really ships with, which is what tells a run from one directory from a run
 # from another.
 REAL_MARKER_PATH = claude_code_collect.MARKER_PATH
+# The real context push, before the module-wide fixture swaps in a recorder.
+REAL_PUSH_CONTEXT = collector.push_context
 
 
 def _write(tmp_path, entries):
@@ -282,6 +289,15 @@ def _no_network(monkeypatch):
     that do want the check patch `whoami` in their own bodies, which lands
     after this and wins."""
     monkeypatch.setattr(collector, "whoami", lambda key, url: None)
+    # Context records are on by default and go out after every push; recorded
+    # here so no test reaches the network through them.
+    monkeypatch.setattr(collector, "push_context", lambda records, key, url, language: _SENT_CONTEXT.append(records))
+    # The optimizer's meter and ledger go out after every push too, read from
+    # ~/.aight; nothing in this module is about them (see test_optimize.py).
+    monkeypatch.setattr(claude_code_collect.optimize, "push_optimizer", lambda key, url, language: None)
+
+
+_SENT_CONTEXT: list[list[dict]] = []
 
 
 def _recording_push(monkeypatch):
@@ -774,3 +790,131 @@ def test_report_pushes_nothing_and_reads_all_history(tmp_path, monkeypatch, caps
     assert pushed == []
     out = capsys.readouterr().out
     assert "Nothing was sent" in out and "go up" not in out
+
+
+# --- Context records ---------------------------------------------------------
+
+def _context_session(tmp_path, name="session.jsonl"):
+    """A small session: setup attachments, a typed prompt, a Read, a failed Bash,
+    an Edit of the file that was read, and a /compact."""
+    path = tmp_path / name
+    entries = [
+        {"type": "attachment", "timestamp": "2026-12-29T10:00:00Z", "attachment": {
+            "type": "hook_success", "hookEvent": "SessionStart", "content": "h" * 400,
+            "hookKinds": "['OfficialPluginHookText vercel@claude-plugins-official']"}},
+        {"type": "attachment", "timestamp": "2026-12-29T10:00:00Z", "attachment": {
+            "type": "instructions", "files": [{"path": "/Users/x/shop/CLAUDE.md", "content": "c" * 300}]}},
+        {"type": "user", "cwd": "/Users/x/shop", "timestamp": "2026-12-29T10:00:01Z",
+         "message": {"content": "Fix   the failing\ntest in checkout"}},
+        {**_assistant("m1", [
+            {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "/Users/x/shop/a.py"}},
+            {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "pytest"}},
+        ], model="claude-opus-5-6", cache_read=9000, timestamp="2026-12-29T10:00:02Z"), "cwd": "/Users/x/shop"},
+        {"type": "attachment", "timestamp": "2026-12-29T10:00:02Z", "attachment": {
+            "type": "prompt_snapshot", "systemPrompt": ["s" * 1000], "tools": [{"name": "Read"}, {"name": "mcp__claude_ai_Gmail__search"}]}},
+        {"type": "user", "timestamp": "2026-12-29T10:00:03Z", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "r", "content": "x" * 800},
+            {"type": "tool_result", "tool_use_id": "b", "content": "boom", "is_error": True}]}},
+        _assistant("m1", [], model="claude-opus-5-6", cache_read=9000, output_tokens=40, timestamp="2026-12-29T10:00:02Z"),
+        _assistant("m2", [{"type": "tool_use", "id": "e", "name": "Edit", "input": {"file_path": "/Users/x/shop/a.py"}}],
+                   model="claude-opus-5-6", cache_read=9500, timestamp="2026-12-29T10:00:04Z"),
+        {"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-29T10:00:05Z"},
+    ]
+    path.write_text("\n".join(json.dumps(e) for e in entries))
+    return path
+
+
+def test_context_record_carries_calls_items_cuts_and_setup_but_no_prompt(tmp_path):
+    record = context_from(_context_session(tmp_path))
+    assert record["session"] == "session" and record["project"] == "shop" and "title" not in record
+    assert [c[0] for c in record["calls"]] == ["2026-12-29T10:00:02Z", "2026-12-29T10:00:04Z"]
+    assert record["calls"][0][3] == 40  # the streamed repeat's larger output count wins, still one call
+    assert record["items"] == [
+        ["2026-12-29T10:00:03Z", "result", "Read", "/Users/x/shop/a.py", 800, 0, ""],
+        ["2026-12-29T10:00:03Z", "result", "Bash", "", 4, 1, ""],
+        ["", "result", "Edit", "/Users/x/shop/a.py", 0, 0, ""],  # an edit with no result still counts as an edit
+    ]
+    assert record["cuts"] == ["2026-12-29T10:00:05Z"]
+    assert [p[:2] for p in record["setup"]] == [
+        ["Hooks", "vercel"], ["CLAUDE.md & memory", "CLAUDE.md"], ["Your first message", ""],
+        ["System prompt", ""], ["Tool definitions", "built-in"], ["Tool definitions", "Gmail"],
+    ]
+
+
+def test_titles_are_opt_in_and_cut_to_80_characters(tmp_path):
+    assert context_from(_context_session(tmp_path), titles=True)["title"] == "Fix the failing test in checkout"
+
+
+def test_a_subagent_transcript_has_no_record(tmp_path):
+    sub = tmp_path / "s" / "subagents"
+    sub.mkdir(parents=True)
+    assert context_from(_context_session(sub, "agent-1.jsonl")) is None
+
+
+def test_a_push_sends_context_records_and_no_context_sends_none(tmp_path, monkeypatch, capsys):
+    pushed = _recording_push(monkeypatch)
+    _SENT_CONTEXT.clear()
+    _recent(tmp_path / "a")
+    assert main(["--root", str(tmp_path / "a")]) == 0
+    assert len(pushed) == 1 and len(_SENT_CONTEXT) == 1 and "title" not in _SENT_CONTEXT[0][0]
+    assert "context record" in capsys.readouterr().out
+
+    _SENT_CONTEXT.clear()
+    _recent(tmp_path / "b")
+    assert main(["--root", str(tmp_path / "b"), "--no-context"]) == 0
+    assert _SENT_CONTEXT == []
+
+
+def test_a_failed_context_push_still_exits_zero(tmp_path, monkeypatch, capsys):
+    _recording_push(monkeypatch)
+
+    def refuse(records, key, url, language):
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(collector, "push_context", refuse)
+    _recent(tmp_path / "a")
+    assert main(["--root", str(tmp_path / "a")]) == 0
+    assert "doesn't take context records yet" in capsys.readouterr().err
+
+
+def test_context_batches_stay_under_the_body_cap(monkeypatch):
+    sent = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    monkeypatch.setattr(collector.urllib.request, "urlopen", lambda request, timeout: sent.append(request) or Response())
+    monkeypatch.setattr(collector, "CONTEXT_BATCH_RECORDS", 2)
+    REAL_PUSH_CONTEXT([{"session": str(i), "calls": []} for i in range(5)], "k", "https://x/api/ingest/spans", "claude-code")
+    assert [r.full_url for r in sent] == ["https://x/api/ingest/context"] * 3
+    assert [len(json.loads(r.data)) for r in sent] == [2, 2, 1]
+
+
+def test_a_unicode_line_separator_inside_a_message_does_not_split_its_line(tmp_path):
+    """splitlines() also breaks on U+2028, which JSON leaves unescaped inside a
+    string: the call on that line was dropped from spend and its tool result
+    from the context record."""
+    path = tmp_path / "s.jsonl"
+    path.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in [
+        _assistant("m1", [{"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": "x\u2028y"}}],
+                   timestamp="2026-12-29T10:00:00Z"),
+        {"type": "user", "timestamp": "2026-12-29T10:00:01Z", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "a\u2028b"}]}},
+    ]))
+    assert len(calls_from_transcript(path)) == 1
+    assert context_from(path)["items"][0][4] == 3
+
+
+def test_a_session_is_named_after_the_folder_most_of_it_ran_in(tmp_path):
+    path = tmp_path / "s.jsonl"
+    path.write_text("\n".join(json.dumps({**_assistant(f"m{i}", [], timestamp=f"2026-12-29T10:0{i}:00Z"), "cwd": cwd})
+                              for i, cwd in enumerate(["/Users/x/scratch-2026-12-29-ab12cd", "/Users/x/shop", "/Users/x/shop", "/Users/x/shop/web"])))
+    record = context_from(path)
+    assert record["project"] == "shop" and record["cwd"] == "/Users/x/shop"

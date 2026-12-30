@@ -153,7 +153,7 @@ def calls_from_rollout(path: Path, since: float | None = None) -> list[Call]:
     counted: dict[str, tuple[float, str, dict]] = {}  # response_id -> record
     fallback: list[tuple[float, str, dict]] = []
 
-    for line in path.read_text(errors="replace").splitlines():
+    for line in path.read_text(errors="replace").split("\n"):  # not splitlines(): it also breaks on U+2028 inside a JSON string
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
