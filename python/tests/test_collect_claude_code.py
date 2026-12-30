@@ -918,3 +918,19 @@ def test_a_session_is_named_after_the_folder_most_of_it_ran_in(tmp_path):
                               for i, cwd in enumerate(["/Users/x/scratch-2026-12-29-ab12cd", "/Users/x/shop", "/Users/x/shop", "/Users/x/shop/web"])))
     record = context_from(path)
     assert record["project"] == "shop" and record["cwd"] == "/Users/x/shop"
+
+
+def test_since_is_the_deliberate_re_send_the_refusal_names(tmp_path, monkeypatch, capsys):
+    """The refusal tells the reader to pass --since. That has to work: a scoped
+    run is not resuming the marker, so the window it guards is the one named."""
+    pushed = _recording_push(monkeypatch)
+    monkeypatch.setattr(collector, "whoami", lambda key, url: {"id": "proj_new", "name": "New"})
+    (tmp_path / "base").mkdir()
+    _recent(tmp_path / "base")
+    claude_code_collect.MARKER_PATH.write_text(
+        json.dumps({"version": 2, "project": {"id": "proj_old", "name": "Old"}, "files": {}})
+    )
+
+    assert main(["--root", str(tmp_path / "base"), "--since", "2020-01-01"]) == 0
+    assert len(pushed) == 1
+    assert json.loads(claude_code_collect.MARKER_PATH.read_text())["project"]["id"] == "proj_new"

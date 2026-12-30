@@ -283,7 +283,8 @@ def whoami(api_key: str, url: str) -> dict | None:
         raise  # a 401 is a bad key, and wants to be loud
 
 
-def _check_destination(config: Collector, api_key: str, url: str) -> tuple[bool, dict | None]:
+def _check_destination(config: Collector, api_key: str, url: str,
+                       manual: bool = False) -> tuple[bool, dict | None]:
     """Ask which project this key writes to, and refuse a key that moved.
 
     Returns (may continue, where the key writes). The second is None both when
@@ -311,6 +312,12 @@ def _check_destination(config: Collector, api_key: str, url: str) -> tuple[bool,
 
     recorded = _marker_project(config)
     if destination and recorded and destination["id"] != recorded["id"]:
+        # --since / --all-time scope the run by hand instead of resuming the
+        # marker, so the window the refusal protects is the one being named.
+        if manual:
+            print(f"Sending to {_label(destination)}; earlier pushes from this machine "
+                  f"went to {_label(recorded)}.", file=sys.stderr)
+            return True, destination
         print(
             f"This key writes to {_label(destination)}, but {config.marker_path} records "
             f"calls already sent to {_label(recorded)}.\n"
@@ -963,7 +970,7 @@ def main(config: Collector, argv: list[str] | None = None) -> int:
     url = os.environ.get("AIGHT_INGEST_URL", DEFAULT_INGEST_URL)
 
     # Which project this key writes to, asked before anything is written.
-    ok, destination = _check_destination(config, api_key, url)
+    ok, destination = _check_destination(config, api_key, url, manual)
     if not ok:
         return 1
 
