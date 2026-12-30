@@ -22,6 +22,17 @@ public final class Remote {
 
     public static final String DEFAULT_INGEST_URL = "https://api.aight.studio/api/ingest/spans";
 
+    /**
+     * {@code /api/ingest/<endpoint>} beside {@code spansUrl} (AIGHT_INGEST_URL,
+     * or the default when null). Events and value used to derive from the
+     * default instead, so an SDK pointed at another server still sent its
+     * earnings to production.
+     */
+    static String siblingUrl(String spansUrl, String endpoint) {
+        String spans = spansUrl == null || spansUrl.isEmpty() ? DEFAULT_INGEST_URL : spansUrl;
+        return spans.substring(0, spans.lastIndexOf('/') + 1) + endpoint;
+    }
+
     // Must match projects.CURRENT_SDK_VERSIONS["java"] on the backend —
     // bump both together on release.
     public static final String SDK_VERSION = "0.1.0";
@@ -87,6 +98,13 @@ public final class Remote {
                     // reads as "match business events by time window" rather
                     // than as a bogus explicit id.
                     .append(",\"trace_id\":").append(quote(b.traceId()));
+            // Every trace id the line ran under in this push; omitted when none.
+            List<String> traceIds = b.traceIds();
+            if (!traceIds.isEmpty()) {
+                json.append(",\"trace_ids\":[")
+                        .append(traceIds.stream().map(Remote::quote).collect(java.util.stream.Collectors.joining(",")))
+                        .append(']');
+            }
             // Omitted, not sent empty, when no tags scope was active.
             if (!k.tags().isEmpty()) {
                 json.append(",\"tags\":").append(tagsJson(k.tags()));
@@ -143,7 +161,7 @@ public final class Remote {
         }
         String endpoint = url != null
                 ? url
-                : System.getenv().getOrDefault("AIGHT_VALUE_INGEST_URL", DEFAULT_INGEST_URL.replace("/spans", "/value"));
+                : System.getenv().getOrDefault("AIGHT_VALUE_INGEST_URL", siblingUrl(System.getenv("AIGHT_INGEST_URL"), "value"));
 
         Map<String, java.util.concurrent.atomic.DoubleAdder> values = Tracing.VALUE_BY_FILE;
         if (values.isEmpty()) {

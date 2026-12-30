@@ -176,7 +176,14 @@ class _Bucket:
     # what the caller measured and passed — see traced_llm_call.
     latency_ms: float = field(default=0.0)
     trace_id: str = field(default="")
+    # Every trace id this line ran under since the last push, not just the
+    # last: one push aggregates many runs, and a business event tagged with any
+    # of them must still match this line by trace.
+    trace_ids: set[str] = field(default_factory=set)
 
+
+# The server's per-row cap on `trace_ids`.
+MAX_TRACE_IDS = 10_000
 
 # One attributed call site, outer-to-leaf.
 Chain = tuple[tuple[str, int, str], ...]
@@ -298,6 +305,10 @@ class CostByLineProcessor(SpanProcessor):
         trace_id = attrs.get("aight.trace_id")
         if trace_id:
             bucket.trace_id = trace_id
+            # ponytail: capped at the server's per-row limit; runs past it fall
+            # back to time-window matching. Push more often if that bites.
+            if len(bucket.trace_ids) < MAX_TRACE_IDS:
+                bucket.trace_ids.add(trace_id)
 
     def shutdown(self) -> None:
         pass

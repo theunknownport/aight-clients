@@ -16,6 +16,17 @@ import (
 // AIGHT_INGEST_URL isn't set.
 const DefaultIngestURL = "https://api.aight.studio/api/ingest/spans"
 
+// siblingURL is /api/ingest/<endpoint> beside wherever spans go. Events and
+// value used to derive from DefaultIngestURL instead, so an SDK pointed at
+// another server with AIGHT_INGEST_URL still sent its earnings to production.
+func siblingURL(endpoint string) string {
+	spans := os.Getenv("AIGHT_INGEST_URL")
+	if spans == "" {
+		spans = DefaultIngestURL
+	}
+	return spans[:strings.LastIndex(spans, "/")+1] + endpoint
+}
+
 // spanFrame is one frame of a row's call chain. The snippet is the source
 // window captured around that line, when it could be read — omitted otherwise,
 // which the Workspace shows as "not captured".
@@ -68,6 +79,8 @@ type spanRow struct {
 	// Empty when the caller never set one, in which case the backend matches
 	// the spend to business events by time window instead of explicitly.
 	TraceID string `json:"trace_id"`
+	// Every trace id the line ran under in this push; omitted when there are none.
+	TraceIDs []string `json:"trace_ids,omitempty"`
 	// Omitted when no WithTags scope was active.
 	Tags map[string]string `json:"tags,omitempty"`
 }
@@ -106,6 +119,7 @@ func Push(p *CostByLineProcessor, apiKey, url string) error {
 			CacheCreationTokens: b.CacheCreationTokens,
 			LatencyMs:           b.LatencyMs,
 			TraceID:             b.TraceID,
+			TraceIDs:            b.TraceIDs,
 		}
 		if k.Tags != "" {
 			_ = json.Unmarshal([]byte(k.Tags), &row.Tags) // our own encoding; cannot fail
@@ -169,7 +183,7 @@ func PushValue(apiKey, url string) error {
 		url = os.Getenv("AIGHT_VALUE_INGEST_URL")
 	}
 	if url == "" {
-		url = DefaultIngestURL[:len(DefaultIngestURL)-len("spans")] + "value"
+		url = siblingURL("value")
 	}
 
 	snap := ValueSnapshot()
@@ -277,7 +291,7 @@ func PushEventCtx(ctx context.Context, eventName string, value float64, opts Eve
 		url = os.Getenv("AIGHT_EVENTS_INGEST_URL")
 	}
 	if url == "" {
-		url = strings.Replace(DefaultIngestURL, "/spans", "/events", 1)
+		url = siblingURL("events")
 	}
 
 	eventID := opts.EventID
