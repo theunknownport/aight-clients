@@ -747,3 +747,51 @@ func TestTracedHTTPClientRowCarriesTheRequestContextTags(t *testing.T) {
 	}
 	t.Fatal("nothing recorded")
 }
+
+func callSiteForRun(run string) {
+	TracedLLMCallInfo("gpt-4o-mini", 10, 5, CallInfo{TraceID: run})
+}
+
+func TestPushSendsEveryTraceIDTheLineRanUnder(t *testing.T) {
+	var sent []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	CostProcessor.Clear()
+	for _, run := range []string{"run-1", "run-2", "run-1"} {
+		callSiteForRun(run)
+	}
+	if err := Push(CostProcessor, "aight_test_key", srv.URL); err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	got := fmt.Sprint(sent[0]["trace_ids"])
+	if got != "[run-1 run-2]" || sent[0]["trace_id"] != "run-1" {
+		t.Fatalf("want trace_ids [run-1 run-2] and trace_id run-1, got %s and %v", got, sent[0]["trace_id"])
+	}
+}
+
+func TestEventsAndValueFollowAightIngestURL(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		_, _ = w.Write([]byte(`{"ingested":1,"results":[]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("AIGHT_INGEST_URL", srv.URL+"/api/ingest/spans")
+	t.Setenv("AIGHT_EVENTS_INGEST_URL", "")
+	t.Setenv("AIGHT_VALUE_INGEST_URL", "")
+
+	if _, err := PushEvent("signup", 0, EventOptions{APIKey: "aight_test_key"}); err != nil {
+		t.Fatalf("PushEvent: %v", err)
+	}
+	ReportValue(1)
+	if err := PushValue("aight_test_key", ""); err != nil {
+		t.Fatalf("PushValue: %v", err)
+	}
+	if fmt.Sprint(paths) != "[/api/ingest/events /api/ingest/value]" {
+		t.Fatalf("events and value must go beside AIGHT_INGEST_URL, got %v", paths)
+	}
+}

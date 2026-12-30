@@ -418,3 +418,35 @@ test('an auto-instrumented span keeps the tags of the scope it started in', () =
   COST_PROCESSOR.onEnd(span) // ends outside the scope
   assert.deepEqual(COST_PROCESSOR.entries()[0].tags, { orderId: 'o_7' })
 })
+
+test('push sends every trace id the line ran under', async () => {
+  COST_PROCESSOR.buckets.clear()
+  function line(id) {
+    tracedLlmCall('gpt-4o-mini', 10, 5, 0, 0, 0, id)
+  }
+  for (const id of ['run-1', 'run-2', 'run-1']) line(id)
+  const [row] = await capturePush()
+  assert.deepEqual(row.trace_ids, ['run-1', 'run-2'])
+  assert.equal(row.trace_id, 'run-1')
+})
+
+test('pushEvent and pushValue follow AIGHT_INGEST_URL', async () => {
+  const saved = { ...process.env }
+  process.env.AIGHT_INGEST_URL = 'http://localhost:8000/api/ingest/spans'
+  delete process.env.AIGHT_EVENTS_INGEST_URL
+  delete process.env.AIGHT_VALUE_INGEST_URL
+  const originalFetch = globalThis.fetch
+  const urls = []
+  globalThis.fetch = async (url) => {
+    urls.push(url)
+    return { ok: true, status: 200, statusText: 'OK', json: async () => ({ ingested: 1, results: [] }) }
+  }
+  try {
+    await pushEvent('signup', 0, { apiKey: 'aight_test_key' })
+    await pushValue(new Map([['agent.js', 1]]), { apiKey: 'aight_test_key' })
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+  assert.deepEqual(urls, ['http://localhost:8000/api/ingest/events', 'http://localhost:8000/api/ingest/value'])
+})

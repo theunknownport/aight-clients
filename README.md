@@ -249,6 +249,8 @@ X-Aight-Sdk-Version: 0.1.0          # optional, ditto
     "latency_ms": 820.5,             # optional, the TOTAL over this row's
                                      # calls in ms, not a per-call average
     "trace_id": "...",               # optional, for explicit event matching
+    "trace_ids": ["...", "..."],     # optional, every trace id this row's
+                                     # calls ran under (up to 10,000)
     "tags": { "order_id": "o_123" }  # optional, business keys for TAGGED
                                      # matching; omitted when empty
   }

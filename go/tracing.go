@@ -142,7 +142,15 @@ type Bucket struct {
 	// id from the run that produced the spend lands on its row. Empty means the
 	// caller never set one, and the server falls back to its time-window match.
 	TraceID string
+	// Every trace id this line ran under since the last push, sorted — filled
+	// by Snapshot from traceIDs. One push aggregates many runs, and a business
+	// event tagged with any of them must still match this line by trace.
+	TraceIDs []string
+	traceIDs map[string]struct{}
 }
+
+// maxTraceIDs is the server's per-row cap on `trace_ids`.
+const maxTraceIDs = 10_000
 
 // Span tags: business keys (order_id, user_id, ...) the server can match a
 // business event against when the event shares one. Limits match the ingest
@@ -276,6 +284,14 @@ func (p *CostByLineProcessor) record(
 	// must not blank the id an earlier call on the same line did report.
 	if traceID != "" {
 		b.TraceID = traceID
+		if b.traceIDs == nil {
+			b.traceIDs = map[string]struct{}{}
+		}
+		// ponytail: capped at the server's per-row limit; runs past it fall back
+		// to time-window matching. Push more often if that bites.
+		if len(b.traceIDs) < maxTraceIDs {
+			b.traceIDs[traceID] = struct{}{}
+		}
 	}
 }
 
@@ -292,7 +308,16 @@ func (p *CostByLineProcessor) Snapshot() map[BucketKey]Bucket {
 	defer p.mu.Unlock()
 	out := make(map[BucketKey]Bucket, len(p.Buckets))
 	for k, b := range p.Buckets {
-		out[k] = *b
+		c := *b
+		// A copy, not the live set: record keeps writing to it after the lock
+		// is released, while Push is still marshalling this snapshot.
+		c.traceIDs = nil
+		c.TraceIDs = make([]string, 0, len(b.traceIDs))
+		for id := range b.traceIDs {
+			c.TraceIDs = append(c.TraceIDs, id)
+		}
+		sort.Strings(c.TraceIDs)
+		out[k] = c
 	}
 	return out
 }

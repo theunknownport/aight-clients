@@ -21,6 +21,13 @@ from .tracing import SNIPPETS, clean_tags, current_tags, current_trace_id
 DEFAULT_INGEST_URL = "https://api.aight.studio/api/ingest/spans"
 
 
+def _sibling_url(endpoint: str) -> str:
+    """`/api/ingest/<endpoint>` beside wherever spans go. Events and value used
+    to derive from the default instead, so an SDK pointed at another server
+    with AIGHT_INGEST_URL still sent its earnings to production."""
+    return os.environ.get("AIGHT_INGEST_URL", DEFAULT_INGEST_URL).rsplit("/", 1)[0] + "/" + endpoint
+
+
 def _send(request: urllib.request.Request) -> bytes:
     """POST and return the response body, keeping the server's own explanation
     when it fails.
@@ -91,6 +98,8 @@ def push(buckets, api_key: str | None = None, url: str | None = None) -> None:
             "latency_ms": b.latency_ms,
             "trace_id": b.trace_id,
         }
+        if b.trace_ids:
+            row["trace_ids"] = sorted(b.trace_ids)
         # Omitted, not sent empty, when no tags scope was active.
         if tags:
             row["tags"] = dict(tags)
@@ -161,7 +170,7 @@ def push_event(
             "No API key. Pass api_key=..., or set AIGHT_API_KEY (get one from "
             "Project settings in your AIght Workspace at aight.studio)."
         )
-    url = url or os.environ.get("AIGHT_EVENTS_INGEST_URL", DEFAULT_INGEST_URL.replace("/spans", "/events"))
+    url = url or os.environ.get("AIGHT_EVENTS_INGEST_URL") or _sibling_url("events")
     event = {
         "event_id": event_id or str(uuid.uuid4()),
         "event_name": event_name,
@@ -198,7 +207,7 @@ def push_value(value_by_file, api_key: str | None = None, url: str | None = None
             "No API key. Pass api_key=..., or set AIGHT_API_KEY (get one from "
             "Project settings in your AIght Workspace at aight.studio)."
         )
-    url = url or os.environ.get("AIGHT_VALUE_INGEST_URL", DEFAULT_INGEST_URL.replace("/spans", "/value"))
+    url = url or os.environ.get("AIGHT_VALUE_INGEST_URL") or _sibling_url("value")
     rows = [{"filepath": filepath, "value_usd": value} for filepath, value in value_by_file.items()]
     if not rows:
         return

@@ -214,10 +214,17 @@ class Bucket {
     // trace id and once without is still the traced run. '' means nobody set
     // one, which the server reads as "no explicit match available".
     this.traceId = ''
+    // Every trace id this line ran under since the last push, not just the
+    // last: one push aggregates many runs, and a business event tagged with
+    // any of them must still match this line by trace.
+    this.traceIds = new Set()
     // Part of the bucket key, copied here so entries() can hand it back.
     this.tags = {}
   }
 }
+
+/** The server's per-row cap on `trace_ids`. */
+const MAX_TRACE_IDS = 10_000
 
 export class CostByLineProcessor {
   constructor() {
@@ -262,7 +269,12 @@ export class CostByLineProcessor {
     bucket.cacheReadTokens += cacheReadTokens
     bucket.cacheCreationTokens += cacheCreationTokens
     bucket.latencyMs += latencyMs
-    if (traceId) bucket.traceId = traceId
+    if (traceId) {
+      bucket.traceId = traceId
+      // ponytail: capped at the server's per-row limit; runs past it fall back
+      // to time-window matching. Push more often if that bites.
+      if (bucket.traceIds.size < MAX_TRACE_IDS) bucket.traceIds.add(traceId)
+    }
   }
 
   /**

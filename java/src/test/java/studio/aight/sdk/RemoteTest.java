@@ -155,7 +155,7 @@ class RemoteTest {
         assertEquals("\"calls\":1,\"model\":\"gpt-4o\""
                 + ",\"input_tokens\":400,\"output_tokens\":500"
                 + ",\"cache_read_tokens\":9600,\"cache_creation_tokens\":3000"
-                + ",\"trace_id\":\"run-1\",\"latency_ms\":250.0}]",
+                + ",\"trace_id\":\"run-1\",\"trace_ids\":[\"run-1\"],\"latency_ms\":250.0}]",
                 sent.substring(tail + 2), sent);
         // The model travels with the row, or the platform has nothing to price.
         assertTrue(sent.contains("\"model\":\"gpt-4o\""), sent);
@@ -310,5 +310,26 @@ class RemoteTest {
                     .withTags(Map.of("x", "y")));
             assertTrue(body.get().contains("\"tags\":{\"x\":\"y\"}"), body.get());
         }
+    }
+
+    @Test
+    void pushSendsEveryTraceIdTheLineRanUnder() throws Exception {
+        Tracing.COST_PROCESSOR.clear();
+        Tracing.BucketKey line = new Tracing.BucketKey("RemoteTest.java", 3, "stub", "gpt-4o-mini");
+        for (String run : List.of("run-1", "run-2", "run-1")) {
+            Tracing.COST_PROCESSOR.record(line, 10, 5, new Tracing.CallInfo(0, 0, 0, run));
+        }
+
+        Remote.push(Tracing.COST_PROCESSOR, "k", spansUrl);
+
+        String sent = body.get();
+        assertTrue(sent.contains("\"trace_id\":\"run-1\",\"trace_ids\":[\"run-1\",\"run-2\"]"), sent);
+    }
+
+    @Test
+    void eventsAndValueGoBesideTheSpansUrl() {
+        assertEquals("http://localhost:8000/api/ingest/events",
+                Remote.siblingUrl("http://localhost:8000/api/ingest/spans", "events"));
+        assertEquals("https://api.aight.studio/api/ingest/value", Remote.siblingUrl(null, "value"));
     }
 }

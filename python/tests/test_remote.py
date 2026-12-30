@@ -376,3 +376,41 @@ def test_push_event_with_no_context_sends_empty_trace_id(monkeypatch):
 
     assert captured["body"]["trace_id"] == ""
     assert captured["body"]["event_id"]  # auto-generated, non-empty
+
+
+def test_push_sends_every_trace_id_the_line_ran_under(monkeypatch):
+    monkeypatch.setenv("AIGHT_API_KEY", "aight_test_key")
+    COST_PROCESSOR.buckets.clear()
+    for run in ("run-1", "run-2", "run-1"):
+        traced_llm_call("gpt-4o-mini", 10, 5, trace_id=run)
+    captured = {}
+
+    def fake_urlopen(request, timeout=10):
+        captured["body"] = json.loads(request.data)
+        return _FakeResponse()
+
+    with patch("aight.remote.urllib.request.urlopen", side_effect=fake_urlopen):
+        push(COST_PROCESSOR.buckets)
+    (row,) = captured["body"]
+    assert row["trace_ids"] == ["run-1", "run-2"]
+    assert row["trace_id"] == "run-1"
+
+
+@pytest.mark.parametrize("send", [
+    lambda: push_event("signup", event_id="e1"),
+    lambda: push_value({"agent.py": 1.0}),
+])
+def test_events_and_value_follow_aight_ingest_url(monkeypatch, send):
+    monkeypatch.setenv("AIGHT_API_KEY", "aight_test_key")
+    monkeypatch.setenv("AIGHT_INGEST_URL", "http://localhost:8000/api/ingest/spans")
+    monkeypatch.delenv("AIGHT_EVENTS_INGEST_URL", raising=False)
+    monkeypatch.delenv("AIGHT_VALUE_INGEST_URL", raising=False)
+    urls = []
+
+    def fake_urlopen(request, timeout=10):
+        urls.append(request.full_url)
+        return _FakeResponse()
+
+    with patch("aight.remote.urllib.request.urlopen", side_effect=fake_urlopen):
+        send()
+    assert urls[0].startswith("http://localhost:8000/api/ingest/")

@@ -6,6 +6,14 @@ import { cleanTags, currentTags, snippetFor } from './tracing.js'
 
 export const DEFAULT_INGEST_URL = 'https://api.aight.studio/api/ingest/spans'
 
+/** `/api/ingest/<endpoint>` beside wherever spans go. Events and value used to
+ * derive from the default instead, so an SDK pointed at another server with
+ * AIGHT_INGEST_URL still sent its earnings to production. */
+function siblingUrl(endpoint) {
+  const spans = process.env.AIGHT_INGEST_URL || DEFAULT_INGEST_URL
+  return `${spans.slice(0, spans.lastIndexOf('/'))}/${endpoint}`
+}
+
 // Must match projects.CURRENT_SDK_VERSIONS["node"] on the backend — bump
 // both together on release.
 export const SDK_VERSION = '0.2.0'
@@ -100,6 +108,7 @@ export async function push(costProcessor, { apiKey, url } = {}) {
     // the server matches the two EXPLICITLY instead of guessing by time window.
     // '' means nobody set one — not a match, rather than a wrong one.
     trace_id: e.traceId,
+    trace_ids: e.traceIds.size ? [...e.traceIds].sort() : undefined,
     // Omitted, not sent empty, when no withTags() scope was active.
     tags: Object.keys(e.tags).length ? e.tags : undefined,
   }))
@@ -126,7 +135,7 @@ export async function push(costProcessor, { apiKey, url } = {}) {
  */
 export async function pushValue(valueByFile, { apiKey, url } = {}) {
   const key = requireKey(apiKey)
-  const endpoint = url || process.env.AIGHT_VALUE_INGEST_URL || DEFAULT_INGEST_URL.replace('/spans', '/value')
+  const endpoint = url || process.env.AIGHT_VALUE_INGEST_URL || siblingUrl('value')
   const rows = [...valueByFile.entries()].map(([filepath, value]) => ({ filepath, value_usd: value }))
   if (rows.length === 0) return
 
@@ -166,7 +175,7 @@ export async function pushEvent(
 ) {
   const key = requireKey(apiKey)
   const endpoint =
-    url || process.env.AIGHT_EVENTS_INGEST_URL || DEFAULT_INGEST_URL.replace('/spans', '/events')
+    url || process.env.AIGHT_EVENTS_INGEST_URL || siblingUrl('events')
   const event = {
     event_id: eventId || randomUUID(),
     event_name: eventName,

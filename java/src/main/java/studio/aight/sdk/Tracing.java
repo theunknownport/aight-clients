@@ -160,6 +160,10 @@ public final class Tracing {
         // Empty means "no explicit trace id", which the server reads as an
         // implicit time-window match rather than an explicit one.
         volatile String traceId = "";
+        // Every trace id this line ran under since the last push, not just the
+        // last: one push aggregates many runs, and a business event tagged with
+        // any of them must still match this line by trace.
+        final Set<String> traceIds = ConcurrentHashMap.newKeySet();
 
         public int calls() {
             return calls.get();
@@ -190,6 +194,11 @@ public final class Tracing {
         public String traceId() {
             return traceId;
         }
+
+        /** Every trace id recorded here since the last push, sorted. */
+        public List<String> traceIds() {
+            return traceIds.stream().sorted().collect(Collectors.toList());
+        }
     }
 
     /**
@@ -197,6 +206,9 @@ public final class Tracing {
      * is what {@link Remote#push} sends for the platform to price.
      */
     public static final class CostByLineProcessor {
+        /** The server's per-row cap on {@code trace_ids}. */
+        static final int MAX_TRACE_IDS = 10_000;
+
         private final ConcurrentHashMap<BucketKey, Bucket> buckets = new ConcurrentHashMap<>();
 
         void record(BucketKey key, int inputTokens, int outputTokens, CallInfo info) {
@@ -209,6 +221,11 @@ public final class Tracing {
             b.latencyMs.add(info.latencyMs());
             if (!info.traceId().isEmpty()) {
                 b.traceId = info.traceId();
+                // ponytail: capped at the server's per-row limit (loosely, under
+                // concurrency); runs past it fall back to time-window matching.
+                if (b.traceIds.size() < MAX_TRACE_IDS) {
+                    b.traceIds.add(info.traceId());
+                }
             }
         }
 

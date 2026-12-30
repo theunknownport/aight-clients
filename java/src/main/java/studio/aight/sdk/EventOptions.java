@@ -41,7 +41,7 @@ public record EventOptions(
         url = (url == null || url.isEmpty())
                 ? System.getenv().getOrDefault(
                         "AIGHT_EVENTS_INGEST_URL",
-                        Remote.DEFAULT_INGEST_URL.replace("/spans", "/events"))
+                        Remote.siblingUrl(System.getenv("AIGHT_INGEST_URL"), "events"))
                 : url;
         agent = agent == null ? "" : agent;
         // Same limits and stringifying as a tags scope; empty means "use the
