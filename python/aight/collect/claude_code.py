@@ -66,6 +66,7 @@ import base64
 import binascii
 import json
 import re
+import struct
 from pathlib import Path
 
 from . import base, optimize, service
@@ -192,8 +193,11 @@ def calls_from_transcript(path: Path, since: float | None = None) -> list[Call]:
 
 FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit"}
 EDIT_TOOLS = FILE_TOOLS - {"Read"}
-# An image (a screenshot) is ~1,500 tokens; a PDF ~2,000 a page, its text plus
-# an image of the page. Kept as characters, 4 to a token, like text.
+# An image costs what the API bills for its size: scaled to fit 1568 px on the
+# long edge and ~1.15 megapixels, then width x height / 750 tokens. One whose
+# header can't be read counts as ~1,500, a screen-sized screenshot. A PDF is
+# ~2,000 a page, its text plus an image of the page. Kept as characters, 4 to
+# a token, like text.
 IMAGE_CHARS = 1500 * 4
 PDF_PAGE_CHARS = 2000 * 4
 _PDF_PAGE = re.compile(rb"/Type\s*/Page[^s]")
@@ -209,6 +213,48 @@ def _pdf_pages(data: str) -> int:
         return 1
 
 
+def _image_size(data: str) -> tuple[int, int] | None:
+    """Width and height from a base64 PNG, GIF, JPEG or WebP header (the four
+    formats the API takes), or None."""
+    try:
+        b = base64.b64decode(data[: 65536 - 65536 % 4])
+    except (binascii.Error, ValueError):
+        return None
+    if b[:8] == b"\x89PNG\r\n\x1a\n" and len(b) >= 24:
+        return struct.unpack(">II", b[16:24])
+    if b[:6] in (b"GIF87a", b"GIF89a") and len(b) >= 10:
+        return struct.unpack("<HH", b[6:10])
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP" and len(b) >= 30:
+        chunk = b[12:16]
+        if chunk == b"VP8X":
+            return 1 + int.from_bytes(b[24:27], "little"), 1 + int.from_bytes(b[27:30], "little")
+        if chunk == b"VP8 ":
+            w, h = struct.unpack("<HH", b[26:30])
+            return w & 0x3FFF, h & 0x3FFF
+        if chunk == b"VP8L":
+            bits = int.from_bytes(b[21:25], "little")
+            return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if b[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 <= len(b) and b[i] == 0xFF:
+            marker = b[i + 1]
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                h, w = struct.unpack(">HH", b[i + 5 : i + 9])
+                return w, h
+            i += 2 + struct.unpack(">H", b[i + 2 : i + 4])[0]
+    return None
+
+
+def _image_chars(block: dict) -> int:
+    data = (block.get("source") or {}).get("data")
+    size = _image_size(data) if isinstance(data, str) else None
+    if not size or not all(size):
+        return IMAGE_CHARS
+    w, h = size
+    scale = min(1.0, 1568 / max(w, h), (1_150_000 / (w * h)) ** 0.5)
+    return max(1, round(w * scale * h * scale / 750)) * 4
+
+
 def _chars(content) -> int:
     """Characters a message adds to the context."""
     if isinstance(content, str):
@@ -221,7 +267,7 @@ def _chars(content) -> int:
             continue
         source = block.get("source") or {}
         if block.get("type") == "image":
-            n += IMAGE_CHARS
+            n += _image_chars(block)
         elif block.get("type") == "document" and isinstance(source.get("data"), str):
             n += _pdf_pages(source["data"]) * PDF_PAGE_CHARS
         elif isinstance(block.get("text"), str):
@@ -266,13 +312,31 @@ def setup_parts(a: dict) -> list[list]:
             by[server] = by.get(server, 0) + _json_len(tool)
         return [["System prompt", "", _chars_of(a.get("systemPrompt"))]] + [["Tool definitions", n, c] for n, c in by.items()]
     if kind == "deferred_tools_delta":
-        return [["Deferred tool list", "", _chars_of(a.get("addedLines"))]]
+        # By server, like tool definitions, so turning one off shows what it took.
+        by = {}
+        for line in a.get("addedLines") or []:
+            if isinstance(line, str):
+                server = _server_label(line.split("__")[1]) if line.startswith("mcp__") and line.count("__") >= 2 else "built-in"
+                by[server] = by.get(server, 0) + len(line)
+        return [["Deferred tool list", n, c] for n, c in by.items()]
     if kind == "mcp_instructions_delta":
         names = a.get("addedNames") or []
         return [["MCP instructions", _server_label(str(names[i]) if i < len(names) else "unnamed"), _chars_of(b)]
                 for i, b in enumerate(a.get("addedBlocks") or [])]
     if kind == "skill_listing":
-        return [] if a.get("isInitial") is False else [["Skills list", "", _chars_of(a.get("content"))]]
+        if a.get("isInitial") is False:
+            return []
+        content = a.get("content")
+        if not isinstance(content, str):
+            return [["Skills list", "", _chars_of(content)]]
+        # Split by plugin ("vercel:deploy" is vercel's, a bare name is yours), so
+        # the Workspace can see which plugin fills Claude Code's skills budget.
+        by: dict[str, int] = {}
+        for line in re.findall(r"[^\n]*\n|[^\n]+$", content):
+            match = re.match(r"- ([^\s:]+):[^\s:]", line)
+            name = match.group(1) if match else ""
+            by[name] = by.get(name, 0) + len(line)
+        return [["Skills list", name, chars] for name, chars in by.items()]
     if kind == "agent_listing_delta":
         return [["Agent list", "", _chars_of(a.get("addedLines"))]]
     if kind == "instructions":

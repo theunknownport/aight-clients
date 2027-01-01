@@ -217,3 +217,27 @@ def test_push_sends_new_lines_and_keeps_offset_on_failure(home, monkeypatch):
     monkeypatch.setattr(optimize, "_post", lambda url, body, key, lang: sent.append((url, body)))
     push_optimizer("k", "https://api.example/api/ingest/spans", "claude-code")
     assert [b[0]["fix"] for _, b in sent] == ["habit:clear"]
+
+
+def test_a_new_key_resends_the_ledger_so_a_repointed_collector_keeps_its_fixes(home, monkeypatch):
+    # Offsets used to be one per machine: after switching to another project's
+    # key, every fix applied earlier stayed in the old project for good.
+    log_fix("mcp-off:railway")
+    sent = []
+    monkeypatch.setattr(optimize, "_post", lambda url, body, key, lang: sent.append((key, url, body)))
+    push_optimizer("old-key", "https://api.example/api/ingest/spans", "claude-code")
+    push_optimizer("new-key", "https://api.example/api/ingest/spans", "claude-code")
+    assert [(k, b[0]["fix"]) for k, u, b in sent if u.endswith("/fixes")] == [("old-key", "mcp-off:railway"), ("new-key", "mcp-off:railway")]
+    sent.clear()
+    push_optimizer("new-key", "https://api.example/api/ingest/spans", "claude-code")
+    push_optimizer("old-key", "https://api.example/api/ingest/spans", "claude-code")
+    assert sent == []
+    assert "new-key" not in (home / ".aight" / "optimizer_push.json").read_text()
+
+
+def test_a_connector_is_switched_off_under_its_exact_name():
+    # The tool prefix drops the "&"; Claude Code matches disabledMcpServers by
+    # the real name, so the rebuilt one would switch nothing off.
+    real = "claude.ai Adspirer Ads & Performance Marketing Agent"
+    raw = "claude_ai_Adspirer_Ads_Performance_Marketing_Agent"
+    assert optimize.resolve_server("Adspirer Ads Performance Marketing Agent", {}, {raw}, {real}) == real

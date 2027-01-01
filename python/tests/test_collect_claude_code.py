@@ -983,3 +983,41 @@ def test_a_resume_after_a_streamed_message_sends_nothing_again(tmp_path):
     ]))
     (call,) = calls_from_transcript(path)
     assert calls_from_transcript(path, since=call.timestamp) == []
+
+
+def test_an_image_counts_what_its_size_costs_not_a_flat_screenshot():
+    # Two small screenshots in a first message were counted as ~1,500 tokens
+    # each; the API bills them at width x height / 750, ~730 together. The
+    # 3K gap moved a session's "Not broken down" by exactly that much.
+    import base64
+    import struct
+
+    def png(w, h):
+        return base64.b64encode(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", w, h)).decode()
+
+    def image(data):
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+
+    chars = claude_code_collect._chars
+    assert chars([image(png(466, 675))]) == round(466 * 675 / 750) * 4
+    assert chars([{"type": "text", "text": "hi"}, image(png(610, 384))]) == 2 + round(610 * 384 / 750) * 4
+    # Scaled like the API: a Retina screenshot lands near the 1,600 ceiling, not at 7,900.
+    assert 1400 * 4 < chars([image(png(3024, 1964))]) <= 1600 * 4
+    assert chars([image("not base64 at all")]) == claude_code_collect.IMAGE_CHARS
+
+
+def test_the_skills_list_is_split_by_the_plugin_each_skill_comes_from():
+    content = ("The following skills are available:\n\n- graphify: Turns input into a graph\n"
+               "- vercel:deploy: Deploy to Vercel\n- vercel:env\n- loop\n- ponytail:ponytail: Be lazy")
+    parts = claude_code_collect.setup_parts({"type": "skill_listing", "content": content})
+    by = {name: chars for _, name, chars in parts}
+    assert set(by) == {"", "vercel", "ponytail"}
+    assert sum(by.values()) == len(content)
+    assert by["vercel"] == len("- vercel:deploy: Deploy to Vercel\n- vercel:env\n")
+    assert claude_code_collect.setup_parts({"type": "skill_listing", "isInitial": False, "content": content}) == []
+
+
+def test_the_deferred_tool_list_is_split_by_server():
+    lines = ["WebSearch", "mcp__railway__deploy", "mcp__railway__logs", "mcp__claude_ai_Notion__search"]
+    parts = claude_code_collect.setup_parts({"type": "deferred_tools_delta", "addedLines": lines})
+    assert {n: c for _, n, c in parts} == {"built-in": 9, "railway": 38, "Notion": 29}

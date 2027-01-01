@@ -22,6 +22,7 @@ Paths are resolved from Path.home() at call time, never at import, so a test
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -125,6 +126,7 @@ def scan() -> dict:
     raws: set[str] = set()
     listed: set[str] = set()
     used: set[str] = set()
+    connectors: set[str] = set()
     for path in _recent_transcripts():
         try:
             text = path.read_text(errors="replace")
@@ -133,13 +135,15 @@ def scan() -> dict:
         raws.update(MCP_RAW.findall(text))
         used.update(COMMAND_NAME.findall(text))
         for line in text.splitlines():
-            if '"skill_listing"' not in line and '"Skill"' not in line:
+            if '"skill_listing"' not in line and '"Skill"' not in line and '"mcp_instructions_delta"' not in line:
                 continue
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
                 continue
             attachment = entry.get("attachment") or {}
+            if attachment.get("type") == "mcp_instructions_delta":
+                connectors.update(n for n in attachment.get("addedNames") or [] if isinstance(n, str) and n.startswith("claude.ai "))
             if attachment.get("type") == "skill_listing":
                 listed.update(n for n in attachment.get("names") or [] if isinstance(n, str))
             content = (entry.get("message") or {}).get("content")
@@ -148,7 +152,7 @@ def scan() -> dict:
                     skill = (block.get("input") or {}).get("skill")
                     if isinstance(skill, str):
                         used.add(skill.lstrip("/"))
-    return {"raws": raws, "listed": listed, "used": used}
+    return {"raws": raws, "listed": listed, "used": used, "connectors": connectors}
 
 
 def label(raw: str) -> str:
@@ -177,7 +181,7 @@ def _config_servers(config: dict) -> set[str]:
     return names
 
 
-def resolve_server(name: str, config: dict, raws: set[str]) -> str:
+def resolve_server(name: str, config: dict, raws: set[str], connectors: set[str] = frozenset()) -> str:
     """The server's name as Claude Code keys it in disabledMcpServers."""
     configured = _config_servers(config)
     if name in configured:
@@ -192,7 +196,9 @@ def resolve_server(name: str, config: dict, raws: set[str]) -> str:
         raise FixError(f"{name!r} comes from the {plugin} plugin. Turn the plugin off instead: "
                        f"aight-collect --apply plugin-off:{plugin}")
     if raw.startswith("claude_ai_"):
-        return f"claude.ai {label(raw)}"
+        # Claude Code matches disabledMcpServers by the connector's exact name,
+        # "claude.ai Ads & Co", which the tool prefix has lost the "&" from.
+        return next((c for c in sorted(connectors) if _normalise(c) == raw), f"claude.ai {label(raw)}")
     for key in configured:
         if _normalise(key) == raw:
             return key
@@ -225,7 +231,8 @@ def apply_fix(fix: str, project: str | None = None, all_projects: bool = False) 
     if fix.startswith("mcp-off:"):
         path = global_config_path()
         config = _load(path)
-        server = resolve_server(fix.split(":", 1)[1], config, scan()["raws"])
+        found = scan()
+        server = resolve_server(fix.split(":", 1)[1], config, found["raws"], found["connectors"])
         added = []
         for key in _project_keys(config, project, all_projects):
             entry = config["projects"][key]
@@ -246,7 +253,9 @@ def apply_fix(fix: str, project: str | None = None, all_projects: bool = False) 
         plugins = settings.setdefault("enabledPlugins", {})
         key = name if name in plugins else next((k for k in plugins if k.split("@")[0] == name and plugins[k]), None)
         if key is None:
-            raise FixError(f"No enabled plugin called {name!r} in {path}.")
+            raise FixError(f"No enabled plugin called {name!r} in {path}. A plugin that comes from the Claude "
+                           "app (claude.ai or Desktop) isn't listed there: switch it off in the app's plugin "
+                           "settings, then record it with --log-fix plugin-off:" + name + ".")
         if plugins[key] is False:
             raise FixError(f"{key} is already off.")
         detail = {"key": key, "prev": plugins[key]}
@@ -469,13 +478,18 @@ def _post(url: str, body: list, api_key: str, language: str) -> None:
 def push_optimizer(api_key: str, ingest_url: str, language: str) -> None:
     """Send the ledger and meter lines written since the last successful push.
     Both endpoints ignore duplicates, so a retry can't double anything; the
-    offsets only save re-sending. Failures cost the Optimize screen an update,
-    never a span."""
+    offsets only save re-sending. They are kept per key: a collector repointed
+    at another project's key starts from the top, or every fix made before the
+    move would stay in the old project. Failures cost the Optimize screen an
+    update, never a span."""
     base = ingest_url.rsplit("/", 1)[0]
     try:
-        state = json.loads(_push_state_path().read_text())
+        all_state = json.loads(_push_state_path().read_text())
     except (OSError, ValueError):
-        state = {}
+        all_state = {}
+    key = hashlib.sha256(api_key.encode()).hexdigest()[:16]  # the key itself never lands on disk
+    state = all_state.get(key) if isinstance(all_state.get(key), dict) else {}
+    all_state[key] = state
     for name, path, limit in (("limits", limits_path(), LIMITS_PER_PUSH), ("fixes", ledger_path(), FIXES_PER_PUSH)):
         if not path.exists():
             continue
@@ -502,7 +516,7 @@ def push_optimizer(api_key: str, ingest_url: str, language: str) -> None:
             return
         state[name] = offset + len(complete)
         aight_dir().mkdir(parents=True, exist_ok=True)
-        _push_state_path().write_text(json.dumps(state))
+        _push_state_path().write_text(json.dumps({k: v for k, v in all_state.items() if isinstance(v, dict)}))
 
 
 # --- CLI ------------------------------------------------------------------------
