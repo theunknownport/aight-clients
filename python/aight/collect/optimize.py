@@ -240,11 +240,23 @@ def apply_fix(fix: str, project: str | None = None, all_projects: bool = False) 
             if server not in disabled:
                 disabled.append(server)
                 added.append(key)
-        if not added:
+        # disabledMcpServers only reaches projects that exist today; a server
+        # defined for every project would load again in the next new one. Its
+        # definition is parked in the ledger instead, and --undo puts it back.
+        parked = config.get("mcpServers", {}).pop(server, None) if all_projects else None
+        if not added and parked is None:
             raise FixError(f"{server} is already off there.")
         _save(path, config)
-        _verify(path, lambda c: all(server in c["projects"][k].get("disabledMcpServers", []) for k in added))
+        _verify(path, lambda c: all(server in c["projects"][k].get("disabledMcpServers", []) for k in added)
+                and (parked is None or server not in (c.get("mcpServers") or {})))
         detail = {"server": server, "projects": added}
+        if parked is not None:
+            detail["parked"] = parked
+            print(f"{server} was set up for every project, so new ones would load it again. Its definition is kept "
+                  f"in the fix log; aight-collect --undo mcp-off:{fix.split(':', 1)[1]} puts it back.")
+        elif all_projects and server.startswith("claude.ai "):
+            print(f"Off in every existing project. {server} comes from your claude.ai account, so a new project "
+                  "loads it again: disconnect it at claude.ai, Settings, Connectors, to turn it off everywhere.")
         scope = "all projects" if all_projects else added[0]
     elif fix.startswith("plugin-off:"):
         path = settings_path()
@@ -309,6 +321,8 @@ def undo_fix(fix: str) -> dict:
             disabled = (config.get("projects", {}).get(key) or {}).get("disabledMcpServers") or []
             if d["server"] in disabled:
                 disabled.remove(d["server"])
+        if "parked" in d:
+            config.setdefault("mcpServers", {}).setdefault(d["server"], d["parked"])
     else:
         path = settings_path()
         config = _load(path)

@@ -241,3 +241,25 @@ def test_a_connector_is_switched_off_under_its_exact_name():
     real = "claude.ai Adspirer Ads & Performance Marketing Agent"
     raw = "claude_ai_Adspirer_Ads_Performance_Marketing_Agent"
     assert optimize.resolve_server("Adspirer Ads Performance Marketing Agent", {}, {raw}, {real}) == real
+
+
+def test_mcp_off_all_projects_parks_a_server_set_up_for_every_project(home, project):
+    # disabledMcpServers only reaches projects that exist: a server defined at
+    # the top of ~/.claude.json loaded again in the next new project.
+    config = json.loads((home / ".claude.json").read_text())
+    config["mcpServers"] = {"railway": {"type": "stdio", "command": "npx", "args": ["railway-mcp"]}}
+    _write_json(home / ".claude.json", config)
+    event = apply_fix("mcp-off:railway", all_projects=True)
+    after = json.loads((home / ".claude.json").read_text())
+    assert "railway" not in after["mcpServers"]
+    assert event["detail"]["parked"] == {"type": "stdio", "command": "npx", "args": ["railway-mcp"]}
+    undo_fix("mcp-off:railway")
+    assert json.loads((home / ".claude.json").read_text())["mcpServers"] == config["mcpServers"]
+
+
+def test_mcp_off_in_one_project_leaves_the_shared_definition(home, project):
+    config = json.loads((home / ".claude.json").read_text())
+    config["mcpServers"] = {"railway": {"type": "stdio"}}
+    _write_json(home / ".claude.json", config)
+    apply_fix("mcp-off:railway", project=str(project))
+    assert "railway" in json.loads((home / ".claude.json").read_text())["mcpServers"]
